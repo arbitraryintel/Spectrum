@@ -98,3 +98,8 @@ Details are in [`docs/`](docs):
 - [`docs/app.md`](docs/app.md): the app, its settings and what has been verified.
 - [`docs/protocol.md`](docs/protocol.md): the decoded protocol.
 - [`docs/hid-interfaces.md`](docs/hid-interfaces.md): the dongle's HID interfaces and the wheel.
+
+## Licence
+
+The code is under the [MIT licence](LICENSE). The voice clips in `voice\` are not: they were made with
+elevenlabs.io on the free plan and are for non-commercial use only (see [voice/README.md](voice/README.md)).

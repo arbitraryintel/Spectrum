@@ -8,7 +8,8 @@ These 106 MP3 files are the voice prompts that ship with Spectrum. They were gen
 - `battery-0` to `battery-100`, `charging`: the "say battery level" wheel action ("Battery 73 percent", "charging").
 
 **Terms:** free-plan ElevenLabs output, attributed to elevenlabs.io as the ElevenLabs terms require. ElevenLabs
-grants no commercial licence for free-plan output, so these clips are for non-commercial use only.
+grants no commercial licence for free-plan output, so these clips are for non-commercial use only. They are
+not covered by Spectrum's MIT licence, which applies to the code.
 
 Each file carries ElevenLabs' C2PA content credentials (an embedded manifest marking it as AI-generated). Editing
 the files breaks that signature, so leave them unchanged.
