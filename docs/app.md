@@ -163,8 +163,7 @@ launch action. That is the feature itself, not an escalation.
 - Start with Windows after a real sign-in, and the hand-over to iCUE when it starts while Spectrum is
   connected: verified by the user on 2026-12-18.
 - v0.4 "Say battery level" on the wheel's double press with the bundled voice: verified by the user.
+- v0.4.1 in daily use (user test, 2026-12-18): "Mic off" / "Mic on" voice prompts on a boom flip, battery
+  alerts, and a launch action from a wheel press. The user reported that everything works.
 
-## Not verified yet
-
-- "Mic off" / "Mic on" voice prompts on a real boom flip, and battery alerts firing at the set levels.
-- v0.4.1 launch action from a real wheel press (the launcher itself is covered by the live test).
+All features are verified; nothing is outstanding.
