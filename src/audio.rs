@@ -50,6 +50,9 @@ impl Mic {
     }
 
     pub fn set_level(&self, level: f32) -> Result<(), String> {
+        if !level.is_finite() {
+            return Err("invalid level".into());
+        }
         unsafe { self.vol.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null()).map_err(|e| e.to_string()) }
     }
 
@@ -59,6 +62,9 @@ impl Mic {
     }
 
     pub fn set_db(&self, db: f32) -> Result<(), String> {
+        if !db.is_finite() {
+            return Err("invalid level".into());
+        }
         unsafe { self.vol.SetMasterVolumeLevel(db, std::ptr::null()).map_err(|e| e.to_string()) }
     }
 

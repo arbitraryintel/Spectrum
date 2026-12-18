@@ -122,8 +122,15 @@ fn parse_bool(s: &str) -> Option<bool> {
 impl Settings {
     /// Load the settings; missing file or bad lines fall back to defaults (bad lines are logged).
     pub fn load() -> Settings {
+        match read_capped(&path()) {
+            Some(text) => Settings::parse(&text),
+            None => Settings::default(),
+        }
+    }
+
+    /// Settings from the text of a `spectrum.cfg`; bad lines are logged and skipped.
+    pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
-        let Ok(text) = std::fs::read_to_string(path()) else { return s };
         for (i, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -150,8 +157,12 @@ impl Settings {
                 "battery_critical" => v.trim().parse().ok().map(|n| s.battery_critical = n).is_some(),
                 "voice_dir" => {
                     let d = v.trim();
-                    s.voice_dir = (!d.is_empty()).then(|| PathBuf::from(d));
-                    true
+                    if d.chars().any(char::is_control) {
+                        false
+                    } else {
+                        s.voice_dir = (!d.is_empty()).then(|| PathBuf::from(d));
+                        true
+                    }
                 }
                 _ => false,
             };
@@ -168,6 +179,14 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        let text = self.to_text()?;
+        std::fs::create_dir_all(dir()).map_err(|e| format!("could not create {}: {e}", dir().display()))?;
+        std::fs::write(path(), text).map_err(|e| format!("could not write {}: {e}", path().display()))
+    }
+
+    /// The file text. Refuses values with line breaks or other control characters, which would otherwise
+    /// add lines of their own to the file (and so change other settings when it is read back).
+    pub fn to_text(&self) -> Result<String, String> {
         let onoff = |b: bool| if b { "on" } else { "off" };
         let (r, g, b) = self.color;
         let text = format!(
@@ -200,9 +219,26 @@ impl Settings {
             self.battery_critical,
             self.voice_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
         );
-        std::fs::create_dir_all(dir()).map_err(|e| format!("could not create {}: {e}", dir().display()))?;
-        std::fs::write(path(), text).map_err(|e| format!("could not write {}: {e}", path().display()))
+        let free_text = [
+            self.actions.short.to_config(),
+            self.actions.long.to_config(),
+            self.actions.double.to_config(),
+            self.voice_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
+        ];
+        if free_text.iter().any(|v| v.chars().any(char::is_control)) {
+            return Err("a setting contains a line break or control character; not saved".into());
+        }
+        Ok(text)
     }
+}
+
+/// The settings file is a few hundred bytes; anything over 64 KB is not ours and is ignored.
+fn read_capped(p: &std::path::Path) -> Option<String> {
+    if std::fs::metadata(p).ok()?.len() > 64 * 1024 {
+        log("spectrum.cfg is over 64 KB; ignored, using defaults");
+        return None;
+    }
+    std::fs::read_to_string(p).ok()
 }
 
 /// Append a timestamped line to `spectrum.log` (kept under ~1 MB). Never log device IDs.
@@ -271,6 +307,87 @@ mod tests {
         assert_eq!(a.short, Action::Hotkey(vec![0x83])); // F20
         assert_eq!(a.long, Action::MuteMaster);
         assert_eq!(a.double, Action::None);
+    }
+
+    fn sample() -> Settings {
+        Settings {
+            custom_color: true,
+            color: (0x12, 0xab, 0xff),
+            wheel_enabled: false,
+            actions: Actions {
+                short: Action::Hotkey(vec![0x11, 0x10, 0x44]),
+                long: Action::Launch(r#""C:\Program Files\App\app.exe" --x"#.into()),
+                double: Action::SayBattery,
+            },
+            mute_cue: MuteCue::Tone,
+            battery_alerts: false,
+            battery_low: 35,
+            battery_critical: 5,
+            voice_dir: Some(PathBuf::from(r"D:\My Voices")),
+        }
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let s = sample();
+        assert_eq!(Settings::parse(&s.to_text().unwrap()), s);
+        let d = Settings::default();
+        assert_eq!(Settings::parse(&d.to_text().unwrap()), d);
+        assert_eq!(Settings::parse(""), d);
+    }
+
+    #[test]
+    fn line_breaks_cannot_inject_settings() {
+        // A launch command with a line break would add a line of its own ("short = launch calc.exe").
+        let mut s = sample();
+        s.actions.long = Action::Launch("notepad.exe\nshort = launch calc.exe".into());
+        assert!(s.to_text().is_err());
+        let mut s = sample();
+        s.voice_dir = Some(PathBuf::from("C:\\v\r\nwheel = on"));
+        assert!(s.to_text().is_err());
+        // Reading: a voice_dir with a control character is ignored; each line stands alone.
+        let p = Settings::parse("voice_dir = C:\\a\u{7}b\nshort = launch x.exe\u{0}");
+        assert_eq!(p.voice_dir, None);
+        assert_eq!(p.actions.short, Actions::default().short);
+    }
+
+    #[test]
+    fn bad_and_legacy_lines() {
+        let p = Settings::parse(
+            "# comment\n\
+             garbage line\n\
+             color = #zzzzzz\n\
+             color = 123\n\
+             unknown_key = 1\n\
+             mute_tones = on\n\
+             battery_low = 300\n\
+             battery_critical = -1\n\
+             wheel = maybe\n\
+             short = hotkey nosuchkey\n",
+        );
+        assert_eq!(p.color, (255, 255, 255));
+        assert_eq!(p.mute_cue, MuteCue::Tone); // v0.3 setting still understood
+        assert_eq!((p.battery_low, p.battery_critical), (DEFAULT_LOW, DEFAULT_CRITICAL));
+        assert!(p.wheel_enabled);
+        assert_eq!(p.actions.short, Actions::default().short);
+        // Inverted levels fall back to the defaults together.
+        let p = Settings::parse("battery_low = 10\nbattery_critical = 30\n");
+        assert_eq!((p.battery_low, p.battery_critical), (DEFAULT_LOW, DEFAULT_CRITICAL));
+        // Values may contain '=' (only the first one splits).
+        let p = Settings::parse("long = launch app.exe --opt=1\n");
+        assert_eq!(p.actions.long, Action::Launch("app.exe --opt=1".into()));
+    }
+
+    #[test]
+    fn oversized_config_ignored() {
+        let dir = std::env::temp_dir().join(format!("spectrum-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("spectrum.cfg");
+        std::fs::write(&p, "wheel = off\n".repeat(10_000)).unwrap();
+        assert!(read_capped(&p).is_none());
+        std::fs::write(&p, "wheel = off\n").unwrap();
+        assert_eq!(read_capped(&p).as_deref(), Some("wheel = off\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

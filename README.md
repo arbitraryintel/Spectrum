@@ -95,7 +95,8 @@ a custom colour are on, and restores hardware mode when it quits.
 
 Details are in [`docs/`](docs):
 
-- [`docs/app.md`](docs/app.md): the app, its settings and what has been verified.
+- [`docs/app.md`](docs/app.md): the app, its settings, its [security notes](docs/app.md#security) and what has
+  been verified.
 - [`docs/protocol.md`](docs/protocol.md): the decoded protocol.
 - [`docs/hid-interfaces.md`](docs/hid-interfaces.md): the dongle's HID interfaces and the wheel.
 

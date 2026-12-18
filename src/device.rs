@@ -77,7 +77,7 @@ pub fn running_conflicts() -> Vec<String> {
     found
 }
 
-fn find_interface<'a>(api: &'a HidApi, usage_page: u16, usage: u16) -> Option<&'a DeviceInfo> {
+fn find_interface(api: &HidApi, usage_page: u16, usage: u16) -> Option<&DeviceInfo> {
     targets(api)
         .into_iter()
         .find(|d| d.product_id() == HS80_DONGLE_PID && d.usage_page() == usage_page && d.usage() == usage)
@@ -107,25 +107,53 @@ pub fn open_command_checked(api: &HidApi, force: bool) -> Result<HidDevice, Stri
     open_command(api)
 }
 
-/// Send one command frame and return the reply whose command byte matches (skips status packets).
-pub fn transact(dev: &HidDevice, bytes: &[u8]) -> Result<Vec<u8>, String> {
+/// A 64-byte report 0x02 command frame, or None if `bytes` is not a frame (wrong report ID, too short or too
+/// long). Every frame Spectrum sends goes through here.
+pub fn command_frame(bytes: &[u8]) -> Option<[u8; 64]> {
+    if bytes.len() < 4 || bytes.len() > 64 || bytes[0] != 0x02 || !matches!(bytes[1], DONGLE | HEADSET) {
+        return None;
+    }
     let mut f = [0u8; 64];
     f[..bytes.len()].copy_from_slice(bytes);
+    Some(f)
+}
+
+/// Is `buf` a complete reply (report 0x01) to command byte `want`? Replies carry status at byte 3 and the
+/// value at bytes 4..8, so anything shorter than 8 bytes is ignored.
+pub fn is_reply(buf: &[u8], want: u8) -> bool {
+    buf.len() >= 8 && buf[0] == 0x01 && buf[2] == want
+}
+
+/// Send one command frame and return the reply whose command byte matches (skips status packets).
+pub fn transact(dev: &HidDevice, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let f = command_frame(bytes).ok_or("internal error: malformed command frame")?;
     dev.write(&f).map_err(|e| format!("write error: {e}"))?;
     let want = bytes[2];
     let mut buf = [0u8; 64];
     for _ in 0..8 {
         let n = dev.read_timeout(&mut buf, 150).map_err(|e| format!("read error: {e}"))?;
-        if n >= 6 && buf[0] == 0x01 && buf[2] == want {
+        if is_reply(&buf[..n], want) {
             return Ok(buf[..n].to_vec());
         }
     }
     Err("no matching reply".into())
 }
 
+/// GET frame `02 <target> 02 <prop>` (read-only).
+pub fn get_frame(target: u8, prop: u8) -> Vec<u8> {
+    vec![0x02, target, 0x02, prop]
+}
+
+/// SET frame `02 <target> 01 <prop> 00 <value LE>`.
+pub fn set_frame(target: u8, prop: u8, value: &[u8]) -> Vec<u8> {
+    let mut f = vec![0x02, target, 0x01, prop, 0x00];
+    f.extend_from_slice(value);
+    f
+}
+
 /// GET a property of `target` (DONGLE or HEADSET); returns reply bytes 4..8 as a little-endian u32.
 pub fn get_prop_of(dev: &HidDevice, target: u8, prop: u8) -> Result<u32, String> {
-    let r = transact(dev, &[0x02, target, 0x02, prop])?;
+    let r = transact(dev, &get_frame(target, prop))?;
     if r[3] != 0 {
         return Err(format!("device returned status {:#04x}", r[3]));
     }
@@ -139,9 +167,7 @@ pub fn get_prop(dev: &HidDevice, prop: u8) -> Result<u32, String> {
 
 /// SET a property of `target`: `02 <target> 01 <prop> 00 <value LE>`; Err if the status byte is not 00.
 pub fn set_prop_of(dev: &HidDevice, target: u8, prop: u8, value: &[u8]) -> Result<Vec<u8>, String> {
-    let mut f = vec![0x02, target, 0x01, prop, 0x00];
-    f.extend_from_slice(value);
-    let r = transact(dev, &f)?;
+    let r = transact(dev, &set_frame(target, prop, value))?;
     if r[3] != 0 {
         return Err(format!("device rejected it (status {:#04x})", r[3]));
     }
@@ -217,8 +243,32 @@ pub fn read_brightness(dev: &HidDevice) -> Result<u16, String> {
 
 /// Write brightness 0-100 % (value sent x10). Needs software mode.
 pub fn write_brightness(dev: &HidDevice, pct: u16) -> Result<(), String> {
-    let v = pct.min(100) * 10;
-    set_prop(dev, prop::BRIGHTNESS, &v.to_le_bytes()).map(|_| ())
+    transact_set(dev, &brightness_frame(pct))
+}
+
+/// SET brightness frame: percent (clamped to 100) x 10, u16 LE.
+pub fn brightness_frame(pct: u16) -> Vec<u8> {
+    set_frame(HEADSET, prop::BRIGHTNESS, &(pct.min(100) * 10).to_le_bytes())
+}
+
+/// SET frames for auto shut-off: off = the flag only (as iCUE does); on = flag 1, then the timeout in ms
+/// (minutes clamped to 1-99).
+pub fn auto_off_frames(minutes: Option<u32>) -> Vec<Vec<u8>> {
+    match minutes {
+        None => vec![set_frame(HEADSET, prop::AUTO_OFF_ENABLED, &[0x00, 0x00])],
+        Some(m) => vec![
+            set_frame(HEADSET, prop::AUTO_OFF_ENABLED, &[0x01, 0x00]),
+            set_frame(HEADSET, prop::AUTO_OFF_MS, &(m.clamp(1, 99) * 60_000).to_le_bytes()),
+        ],
+    }
+}
+
+fn transact_set(dev: &HidDevice, frame: &[u8]) -> Result<(), String> {
+    let r = transact(dev, frame)?;
+    if r[3] != 0 {
+        return Err(format!("device rejected it (status {:#04x})", r[3]));
+    }
+    Ok(())
 }
 
 /// Auto shut-off: (enabled, timeout ms).
@@ -229,14 +279,7 @@ pub fn read_auto_off(dev: &HidDevice) -> Result<(bool, u32), String> {
 /// Write auto shut-off. Needs software mode. Off sends only the flag (as iCUE does); on sends the flag,
 /// then the timeout in minutes (1-99).
 pub fn write_auto_off(dev: &HidDevice, minutes: Option<u32>) -> Result<(), String> {
-    match minutes {
-        None => set_prop(dev, prop::AUTO_OFF_ENABLED, &[0x00, 0x00]).map(|_| ()),
-        Some(m) => {
-            let ms = (m.clamp(1, 99) * 60_000).to_le_bytes();
-            set_prop(dev, prop::AUTO_OFF_ENABLED, &[0x01, 0x00])?;
-            set_prop(dev, prop::AUTO_OFF_MS, &ms).map(|_| ())
-        }
-    }
+    auto_off_frames(minutes).iter().try_for_each(|f| transact_set(dev, f))
 }
 
 /// Event report on ff42/0002 (report 0x03).
@@ -263,5 +306,99 @@ pub fn parse_event(buf: &[u8]) -> Option<Event> {
         (0x01, 0x01, 0x0f) | (0x01, 0x01, 0x10) => Some(Event::BatteryChanged),
         (0x00, 0x01, 0x36) => Some(Event::HeadsetGone),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Frames recorded in docs/protocol.md (from captures of the user's own device). Spectrum must send
+    /// exactly these bytes and nothing else.
+    #[test]
+    fn frames_match_captures() {
+        // Compared as sent: zero-padded 64-byte reports (set_mode's trailing 00 is part of that padding).
+        let wire = |b: &[u8]| command_frame(b).unwrap();
+        assert_eq!(wire(&set_frame(HEADSET, prop::MODE, &[MODE_SOFTWARE, 0])), wire(&[0x02, 0x09, 0x01, 0x03, 0x00, 0x02]));
+        assert_eq!(wire(&set_frame(HEADSET, prop::MODE, &[MODE_HARDWARE, 0])), wire(&[0x02, 0x09, 0x01, 0x03, 0x00, 0x01]));
+        assert_eq!(wire(&set_frame(DONGLE, prop::MODE, &[MODE_HARDWARE, 0])), wire(&[0x02, 0x08, 0x01, 0x03, 0x00, 0x01]));
+        assert_eq!(get_frame(HEADSET, prop::BATTERY_LEVEL), [0x02, 0x09, 0x02, 0x0f]);
+        assert_eq!(get_frame(HEADSET, prop::AUTO_OFF_ENABLED), [0x02, 0x09, 0x02, 0x0d]);
+        // Brightness 100 % = 1000 = e8 03; 50 % = 500 = f4 01; over 100 clamps.
+        assert_eq!(brightness_frame(100), [0x02, 0x09, 0x01, 0x02, 0x00, 0xe8, 0x03]);
+        assert_eq!(brightness_frame(50), [0x02, 0x09, 0x01, 0x02, 0x00, 0xf4, 0x01]);
+        assert_eq!(brightness_frame(65535), brightness_frame(100));
+        // Auto shut-off: values from the capture (5, 10, 30, 60 min).
+        let ms = |m| auto_off_frames(Some(m))[1][5..8].to_vec();
+        assert_eq!(ms(5), [0xe0, 0x93, 0x04]);
+        assert_eq!(ms(10), [0xc0, 0x27, 0x09]);
+        assert_eq!(ms(30), [0x40, 0x77, 0x1b]);
+        assert_eq!(ms(60), [0x80, 0xee, 0x36]);
+        assert_eq!(auto_off_frames(Some(60))[0], [0x02, 0x09, 0x01, 0x0d, 0x00, 0x01, 0x00]);
+        assert_eq!(auto_off_frames(None), vec![vec![0x02, 0x09, 0x01, 0x0d, 0x00, 0x00, 0x00]]);
+        assert_eq!(auto_off_frames(Some(0)), auto_off_frames(Some(1)));
+        assert_eq!(auto_off_frames(Some(u32::MAX)), auto_off_frames(Some(99))); // no overflow
+        open_lighting_frame_is_fixed();
+    }
+
+    fn open_lighting_frame_is_fixed() {
+        let f = color_frame(0x12, 0x34, 0x56, true);
+        assert_eq!(f[..8], [0x02, 0x09, 0x06, 0x00, 0x09, 0x00, 0x00, 0x00]);
+        assert_eq!((f[8], f[11], f[14], f[12]), (0x12, 0x34, 0x56, 0x80));
+        assert_eq!(color_frame(0, 0, 0, false)[12], 0x00);
+        assert!(f[15..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn command_frames_are_validated() {
+        assert!(command_frame(&[0x02, 0x09, 0x02, 0x0f]).is_some());
+        assert!(command_frame(&[0x02, 0x09, 0x02]).is_none()); // too short
+        assert!(command_frame(&[0x03, 0x09, 0x02, 0x0f]).is_none()); // wrong report
+        assert!(command_frame(&[0x02, 0x07, 0x02, 0x0f]).is_none()); // unknown target
+        assert!(command_frame(&[0x02; 65]).is_none()); // too long
+        let f = command_frame(&[0x02, 0x08, 0x02, 0x03]).unwrap();
+        assert_eq!(f.len(), 64);
+        assert!(f[4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn replies_need_eight_bytes() {
+        assert!(is_reply(&[0x01, 0x09, 0x02, 0x00, 1, 2, 3, 4], 0x02));
+        assert!(!is_reply(&[0x01, 0x09, 0x02, 0x00, 1, 2], 0x02)); // would index past the end
+        assert!(!is_reply(&[0x01, 0x09, 0x01, 0x00, 1, 2, 3, 4], 0x02)); // other command
+        assert!(!is_reply(&[0x03, 0x09, 0x02, 0x00, 1, 2, 3, 4], 0x02)); // an event, not a reply
+        assert!(!is_reply(&[], 0x02));
+    }
+
+    #[test]
+    fn events_parse_and_never_panic() {
+        assert_eq!(parse_event(&[0x03, 0x01, 0x02, 0x01, 0, 0]), Some(Event::Wheel(true)));
+        assert_eq!(parse_event(&[0x03, 0x01, 0x02, 0x00, 0, 0]), Some(Event::Wheel(false)));
+        assert_eq!(parse_event(&[0x03, 0x01, 0x01, 0xa6, 0x00, 0x01]), Some(Event::MicMuted(true)));
+        assert_eq!(parse_event(&[0x03, 0x01, 0x01, 0xa6, 0x00, 0x00]), Some(Event::MicMuted(false)));
+        assert_eq!(parse_event(&[0x03, 0x01, 0x01, 0x0f, 0, 0]), Some(Event::BatteryChanged));
+        assert_eq!(parse_event(&[0x03, 0x00, 0x01, 0x36, 0, 0]), Some(Event::HeadsetGone));
+        assert_eq!(parse_event(&[0x01, 0x01, 0x02, 0x01, 0, 0]), None);
+        // Every buffer of length 0-8 over a spread of byte values.
+        let vals = [0x00u8, 0x01, 0x02, 0x03, 0x0f, 0x10, 0x36, 0xa6, 0xff];
+        for len in 0..=8usize {
+            let combos = vals.len().pow(len.min(5) as u32);
+            for mut k in 0..combos {
+                let mut b = vec![0u8; len];
+                for x in b.iter_mut().take(5) {
+                    *x = vals[k % vals.len()];
+                    k /= vals.len();
+                }
+                let _ = parse_event(&b);
+            }
+        }
+    }
+
+    #[test]
+    fn battery_reading() {
+        let b = Battery { tenths: 735, state: BATTERY_CHARGING };
+        assert_eq!(b.percent(), 73.5);
+        assert!(b.charging());
+        assert_eq!(Battery { tenths: 0, state: 9 }.state_text(), "state 9");
     }
 }

@@ -89,10 +89,26 @@ pub fn voice_dirs() -> Vec<std::path::PathBuf> {
 /// runs from `target\release` (or `target\debug`).
 pub fn bundled_voice_dir() -> Option<std::path::PathBuf> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    [exe_dir.join("voice"), exe_dir.join("..").join("..").join("voice")]
+    bundled_candidates(&exe_dir)
         .into_iter()
         .find(|d| d.is_dir())
         .map(|d| std::fs::canonicalize(&d).map(strip_verbatim).unwrap_or(d))
+}
+
+/// Where the bundled set may be. The repository root is only considered when the exe really sits in a Cargo
+/// output folder (`<root>\target\release|debug`): for an installed exe, two folders up could be a shared,
+/// writable place such as `C:\`, where anyone could plant audio files for Spectrum to decode.
+fn bundled_candidates(exe_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut v = vec![exe_dir.join("voice")];
+    let is = |p: Option<&std::path::Path>, names: &[&str]| {
+        p.and_then(|p| p.file_name()).and_then(|n| n.to_str()).is_some_and(|n| names.iter().any(|x| n.eq_ignore_ascii_case(x)))
+    };
+    if is(Some(exe_dir), &["release", "debug"]) && is(exe_dir.parent(), &["target"]) {
+        if let Some(root) = exe_dir.parent().and_then(|t| t.parent()) {
+            v.push(root.join("voice"));
+        }
+    }
+    v
 }
 
 /// `\\?\H:\x` (from canonicalize) -> `H:\x`, so paths compare and display normally.
@@ -165,13 +181,30 @@ fn speak_scaled(text: &str) -> Result<(Vec<f32>, u32), String> {
     Ok((s.into_iter().map(|x| x * SAPI_GAIN).collect(), SAPI_RATE))
 }
 
+/// Voice prompts are a few seconds long. Bigger files are refused, and decoding stops after this much audio,
+/// so a wrong or hostile file cannot exhaust memory or tie up the headset.
+const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SECONDS: usize = 30;
+
 /// Decode one of the user's voice files (`.wav` by our parser, anything else by Media Foundation).
 fn load_file(file: &std::path::Path) -> Result<(Vec<f32>, u32), String> {
-    if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
-        std::fs::read(file).map_err(|e| e.to_string()).and_then(|b| parse_wav(&b))
-    } else {
-        decode_with_mf(file)
+    let size = std::fs::metadata(file).map_err(|e| e.to_string())?.len();
+    if size > MAX_FILE_BYTES {
+        return Err(format!("file too large ({size} bytes; voice files are limited to {MAX_FILE_BYTES})"));
     }
+    let (mut s, rate) = if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+        std::fs::read(file).map_err(|e| e.to_string()).and_then(|b| parse_wav(&b))?
+    } else {
+        decode_with_mf(file)?
+    };
+    check_rate(rate)?;
+    s.truncate(rate as usize * MAX_SECONDS);
+    Ok((s, rate))
+}
+
+/// Sample rates a voice file may declare (anything else is a broken or hostile header).
+fn check_rate(rate: u32) -> Result<(), String> {
+    if (1_000..=384_000).contains(&rate) { Ok(()) } else { Err(format!("unsupported sample rate {rate}")) }
 }
 
 /// Speak the battery level (wheel action "Say battery level") on a short-lived thread.
@@ -251,34 +284,37 @@ fn parse_wav(b: &[u8]) -> Result<(Vec<f32>, u32), String> {
     if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return Err("not a WAV file".into());
     }
-    let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
-    let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    // Every read is bounds-checked: a truncated or hostile file gives an error, never a panic.
+    let u16_at = |i: usize| b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
+    let u32_at = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    // (body offset, body length) of the fmt chunk; only kept if the whole body is in the file.
     let (mut fmt, mut data) = (None, None);
-    let mut i = 12;
-    while i + 8 <= b.len() {
+    let mut i = 12usize;
+    while i.saturating_add(8) <= b.len() {
         let id = &b[i..i + 4];
-        let len = u32_at(i + 4) as usize;
+        let len = u32_at(i + 4).unwrap_or(0) as usize;
         let body = i + 8;
-        let end = (body + len).min(b.len());
+        let end = body.saturating_add(len).min(b.len());
         match id {
-            b"fmt " if len >= 16 => fmt = Some(body),
+            b"fmt " if len >= 16 && body.saturating_add(len) <= b.len() => fmt = Some((body, len)),
             b"data" => data = Some((body, end)),
             _ => {}
         }
-        i = body + len + (len & 1);
+        i = body.saturating_add(len).saturating_add(len & 1);
     }
-    let f = fmt.ok_or("no fmt chunk")?;
+    let (f, flen) = fmt.ok_or("no complete fmt chunk")?;
     let (d0, d1) = data.ok_or("no data chunk")?;
-    let mut tag = u16_at(f);
-    let channels = u16_at(f + 2).max(1) as usize;
-    let rate = u32_at(f + 4);
-    let bits = u16_at(f + 14);
-    if tag == 0xFFFE && u32_at(f - 4) >= 40 {
-        tag = u16_at(f + 24); // first two bytes of the sub-format GUID
+    let bad = || "bad fmt chunk".to_string();
+    let mut tag = u16_at(f).ok_or_else(bad)?;
+    let channels = u16_at(f + 2).ok_or_else(bad)?.max(1) as usize;
+    let rate = u32_at(f + 4).ok_or_else(bad)?;
+    let bits = u16_at(f + 14).ok_or_else(bad)?;
+    if tag == 0xFFFE && flen >= 40 {
+        tag = u16_at(f + 24).ok_or_else(bad)?; // first two bytes of the sub-format GUID
     }
     let bytes = (bits as usize).div_ceil(8);
-    if rate == 0 || bytes == 0 {
-        return Err("bad fmt chunk".into());
+    if rate == 0 || bytes == 0 || channels > 32 {
+        return Err(bad());
     }
     let sample = |p: usize| -> Option<f32> {
         Some(match (tag, bits) {
@@ -291,14 +327,16 @@ fn parse_wav(b: &[u8]) -> Result<(Vec<f32>, u32), String> {
         })
     };
     let frame = bytes * channels;
-    let mut out = Vec::with_capacity((d1 - d0) / frame);
+    let mut out = Vec::with_capacity((d1.saturating_sub(d0) / frame).min(rate as usize * MAX_SECONDS));
     let mut p = d0;
-    while p + frame <= d1 {
+    while p + frame <= d1 && out.len() < rate as usize * MAX_SECONDS {
         let mut sum = 0.0;
         for c in 0..channels {
             sum += sample(p + c * bytes).ok_or(format!("unsupported WAV format (tag {tag}, {bits}-bit)"))?;
         }
-        out.push(sum / channels as f32);
+        // Float files can hold NaN or infinity; play those as silence rather than pass them to the device.
+        let v = sum / channels as f32;
+        out.push(if v.is_finite() { v } else { 0.0 });
         p += frame;
     }
     Ok((out, rate))
@@ -324,9 +362,15 @@ fn decode_with_mf(path: &std::path::Path) -> Result<(Vec<f32>, u32), String> {
             let got = reader.GetCurrentMediaType(STREAM).map_err(|e| e.to_string())?;
             let rate = got.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(|e| e.to_string())?;
             let channels = got.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(|e| e.to_string())?.max(1) as usize;
+            check_rate(rate)?;
+            if channels > 32 {
+                return Err(format!("unsupported channel count {channels}"));
+            }
+            // Stop decoding once there is more audio than any prompt needs.
+            let limit = rate as usize * channels * MAX_SECONDS;
 
             let mut pcm: Vec<i16> = Vec::new();
-            loop {
+            while pcm.len() < limit {
                 let mut flags = 0u32;
                 let mut sample = None;
                 reader
@@ -337,8 +381,10 @@ fn decode_with_mf(path: &std::path::Path) -> Result<(Vec<f32>, u32), String> {
                     let mut p = std::ptr::null_mut();
                     let mut len = 0u32;
                     buf.Lock(&mut p, None, Some(&mut len)).map_err(|e| e.to_string())?;
-                    let bytes = std::slice::from_raw_parts(p, len as usize);
-                    pcm.extend(bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])));
+                    if !p.is_null() && len > 0 {
+                        let bytes = std::slice::from_raw_parts(p, len as usize);
+                        pcm.extend(bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])));
+                    }
                     let _ = buf.Unlock();
                 }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
@@ -446,7 +492,7 @@ fn play_samples(samples: &[f32], rate: u32) -> Result<(), String> {
             let mut started = false;
             while pos < data.len() {
                 let padding = client.GetCurrentPadding().map_err(|e| e.to_string())? as usize;
-                let n = (capacity - padding).min(data.len() - pos);
+                let n = capacity.saturating_sub(padding).min(data.len() - pos);
                 if n > 0 {
                     let buf = rc.GetBuffer(n as u32).map_err(|e| e.to_string())?;
                     let part = &data[pos..pos + n];
@@ -489,7 +535,7 @@ fn play_samples(samples: &[f32], rate: u32) -> Result<(), String> {
 }
 
 fn resample(s: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || s.is_empty() {
+    if from == to || s.is_empty() || from == 0 || to == 0 {
         return s.to_vec();
     }
     let n = (s.len() as u64 * to as u64 / from as u64) as usize;
@@ -577,6 +623,185 @@ mod tests {
         let (s, _) = parse_wav(&wav(3, 1, 48_000, 32, &data)).unwrap();
         assert_eq!(s, vec![0.5, -0.5]);
         assert!(parse_wav(b"not a wav").is_err());
+    }
+
+    /// Small deterministic PRNG (xorshift) so the fuzz tests are repeatable without extra crates.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    #[test]
+    fn wav_parser_never_panics_on_damaged_files() {
+        let good = wav(1, 2, 44_100, 16, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        // Every truncation of a valid file.
+        for n in 0..=good.len() {
+            let _ = parse_wav(&good[..n]);
+        }
+        // Random byte flips, insertions and garbage chunk lengths on top of a valid file.
+        let mut rng = Rng(0x5eed_1234_abcd_0001);
+        for _ in 0..50_000 {
+            let mut b = good.clone();
+            for _ in 0..1 + rng.below(6) {
+                match rng.below(3) {
+                    0 => {
+                        let i = rng.below(b.len());
+                        b[i] = rng.next() as u8;
+                    }
+                    1 => {
+                        let i = 12 + rng.below(b.len() - 12);
+                        b.insert(i, rng.next() as u8);
+                    }
+                    _ => {
+                        // A huge or odd chunk length at a chunk-length position.
+                        let i = [16usize, 40][rng.below(2)].min(b.len() - 4);
+                        b[i..i + 4].copy_from_slice(&(rng.next() as u32).to_le_bytes());
+                    }
+                }
+            }
+            if let Ok((s, rate)) = parse_wav(&b) {
+                assert!(rate > 0);
+                assert!(s.len() <= rate as usize * MAX_SECONDS);
+                assert!(s.iter().all(|x| x.is_finite()));
+            }
+        }
+        // Pure random input.
+        for _ in 0..20_000 {
+            let len = rng.below(96);
+            let mut b: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            if len >= 12 && rng.below(2) == 0 {
+                b[0..4].copy_from_slice(b"RIFF");
+                b[8..12].copy_from_slice(b"WAVE");
+            }
+            let _ = parse_wav(&b);
+        }
+    }
+
+    #[test]
+    fn wav_rejects_truncated_fmt_and_bad_headers() {
+        // fmt chunk claims 16 bytes but the file ends after 6 of them (used to index out of bounds).
+        let mut b = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&[1, 0, 1, 0, 0x44, 0xac]);
+        assert!(parse_wav(&b).is_err());
+        // Extensible format whose fmt chunk is too short for the sub-format GUID.
+        assert!(parse_wav(&wav(0xFFFE, 1, 48_000, 16, &[0, 0])).is_err());
+        // Zero rate, zero bits, absurd channel count.
+        assert!(parse_wav(&wav(1, 1, 0, 16, &[0, 0])).is_err());
+        assert!(parse_wav(&wav(1, 1, 48_000, 0, &[0, 0])).is_err());
+        assert!(parse_wav(&wav(1, 1000, 48_000, 8, &[0; 2000])).is_err());
+        // Unsupported sample formats are errors, not garbage audio.
+        assert!(parse_wav(&wav(1, 1, 48_000, 12, &[0, 0, 0, 0])).is_err());
+        assert!(parse_wav(&wav(7, 1, 8_000, 8, &[0, 0])).is_err());
+        // 8- and 24-bit PCM decode to the right values.
+        assert_eq!(parse_wav(&wav(1, 1, 8_000, 8, &[128, 0])).unwrap().0, vec![0.0, -1.0]);
+        assert_eq!(parse_wav(&wav(1, 1, 8_000, 24, &[0, 0, 0x40])).unwrap().0, vec![0.5]);
+    }
+
+    #[test]
+    fn wav_output_is_capped() {
+        // 40 s of 8 kHz silence decodes to at most MAX_SECONDS.
+        let data = vec![128u8; 8_000 * 40];
+        let (s, rate) = parse_wav(&wav(1, 1, 8_000, 8, &data)).unwrap();
+        assert_eq!(s.len(), rate as usize * MAX_SECONDS);
+    }
+
+    #[test]
+    fn sample_rate_limits() {
+        assert!(check_rate(0).is_err());
+        assert!(check_rate(999).is_err());
+        assert!(check_rate(400_000).is_err());
+        assert!(check_rate(8_000).is_ok());
+        assert!(check_rate(48_000).is_ok());
+        assert_eq!(resample(&[0.5, 0.5], 0, 48_000), vec![0.5, 0.5]); // used to divide by zero
+        assert_eq!(resample(&[0.5], 48_000, 0), vec![0.5]);
+        assert!(resample(&[], 22_050, 48_000).is_empty());
+    }
+
+    #[test]
+    fn bundled_set_only_searched_inside_a_cargo_target_folder() {
+        use std::path::{Path, PathBuf};
+        let c = |p: &str| bundled_candidates(Path::new(p));
+        assert_eq!(
+            c(r"H:\Dev\Spectrum\target\release"),
+            vec![PathBuf::from(r"H:\Dev\Spectrum\target\release\voice"), PathBuf::from(r"H:\Dev\Spectrum\voice")]
+        );
+        assert_eq!(c(r"H:\Dev\Spectrum\Target\Debug").len(), 2);
+        // An installed exe: only its own folder, never two levels up (C:\voice would be writable by anyone).
+        assert_eq!(c(r"C:\Program Files\Spectrum"), vec![PathBuf::from(r"C:\Program Files\Spectrum\voice")]);
+        assert_eq!(c(r"C:\Tools\release"), vec![PathBuf::from(r"C:\Tools\release\voice")]);
+        assert_eq!(c(r"C:\target\x").len(), 1);
+    }
+
+    #[test]
+    fn level_files_found_and_closest_picked() {
+        let dir = std::env::temp_dir().join(format!("spectrum-levels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["battery-0.mp3", "battery-50.wav", "battery-100.MP3", "battery-low.mp3", "battery-101.mp3", "battery-7.txt", "x.mp3"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        let mut got: Vec<u32> = level_files_in(&dir).into_iter().map(|(n, _)| n).collect();
+        got.sort();
+        assert_eq!(got, vec![0, 50, 100]);
+        let files = level_files_in(&dir);
+        let closest = |pct: u32| files.iter().min_by_key(|(n, _)| n.abs_diff(pct)).map(|(n, _)| *n);
+        assert_eq!(closest(24), Some(0));
+        assert_eq!(closest(26), Some(50));
+        assert_eq!(closest(99), Some(100));
+        assert!(level_files_in(&dir.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repository_voice_set_is_complete() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("voice");
+        let mut levels: Vec<u32> = level_files_in(&dir).into_iter().map(|(n, _)| n).collect();
+        levels.sort();
+        assert_eq!(levels, (0..=100).collect::<Vec<_>>());
+        for v in Voice::ALL.map(|v| v.name()).into_iter().chain(["charging"]) {
+            assert!(dir.join(format!("{v}.mp3")).is_file(), "{v}.mp3 missing");
+        }
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let len = e.metadata().unwrap().len();
+            assert!(len <= MAX_FILE_BYTES, "{:?} too large", e.file_name());
+        }
+    }
+
+    /// Decodes every bundled MP3 with Media Foundation: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn bundled_mp3s_decode() {
+        crate::audio::com_init();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("voice");
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "mp3") {
+                let (s, rate) = load_file(&p).unwrap_or_else(|err| panic!("{}: {err}", p.display()));
+                let secs = s.len() as f32 / rate as f32;
+                assert!((0.3..10.0).contains(&secs), "{}: {secs} s", p.display());
+                assert!(s.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+                assert!(s.iter().any(|x| x.abs() > 0.01), "{} is silent", p.display());
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_files_refused() {
+        let dir = std::env::temp_dir().join(format!("spectrum-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("big.wav");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(MAX_FILE_BYTES + 1).unwrap(); // sparse; nothing is read
+        assert!(load_file(&p).unwrap_err().contains("too large"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -128,7 +128,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn rgb(c: (u8, u8, u8)) -> COLORREF {
-    c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16
+    (c.0 as u32) | ((c.1 as u32) << 8) | ((c.2 as u32) << 16)
 }
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -205,7 +205,7 @@ fn make_icon(size: i32, fill: Option<(u8, u8, u8)>) -> HICON {
                     }
                 };
                 let a = (a * 255.0) as u32;
-                px[(y * size + x) as usize] = a << 24 | rgbv.0 << 16 | rgbv.1 << 8 | rgbv.2;
+                px[(y * size + x) as usize] = (a << 24) | (rgbv.0 << 16) | (rgbv.1 << 8) | rgbv.2;
             }
         }
         let mask = CreateBitmap(size, size, 1, 1, std::ptr::null());
@@ -340,7 +340,7 @@ impl App {
         let connected = s.link == Link::Connected;
 
         // Tray.
-        let fill = connected.then(|| if self.settings.custom_color { self.settings.color } else { (255, 255, 255) });
+        let fill = connected.then_some(if self.settings.custom_color { self.settings.color } else { (255, 255, 255) });
         let key = fill.map(|(r, g, b)| (r, g, b, true));
         if key != self.icon_key || self.icon.is_null() {
             let icon = make_icon(unsafe { GetSystemMetrics(SM_CXSMICON) }, fill);

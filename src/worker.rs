@@ -468,7 +468,7 @@ impl Worker {
     fn read_all(&mut self) {
         self.read_battery();
         // Brightness reads 0 in hardware mode; it reads the real value in software mode.
-        let br = self.with_software(|c| device::read_brightness(c)).ok();
+        let br = self.with_software(device::read_brightness).ok();
         let Some(c) = self.conn.as_ref() else { return };
         let ao = device::read_auto_off(&c.cmd).ok();
         self.update(|s| {

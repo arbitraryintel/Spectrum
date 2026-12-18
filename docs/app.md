@@ -1,6 +1,6 @@
 # Spectrum app (tray + settings window)
 
-Version 0.4.0 (2026-12-18). Two executables are built from one crate:
+Version 0.4.1 (2026-12-18). Two executables are built from one crate:
 
 | Exe | What it is |
 |---|---|
@@ -45,8 +45,9 @@ The exes land in `target\release\`. Close the tray app before running CLI comman
 
 Wheel actions: Nothing, Mute / unmute speakers, Play / pause, Next track, Previous track, Say battery level
 (voice prompt, see below), Hotkey (keys joined by
-`+`, sent as hardware scan codes so Discord sees them; default short press is `f20`), Launch program (command
-line). With "Double press" set to Nothing, a short press fires as soon as the wheel is released (no 300 ms wait
+`+`, sent as hardware scan codes so Discord sees them; default short press is `f20`), Launch program (a
+program, document or URL, then its parameters; quote paths with spaces; started by the Windows shell without a
+command interpreter, so `&` or `|` are passed to the program as text). With "Double press" set to Nothing, a short press fires as soon as the wheel is released (no 300 ms wait
 for a second press).
 
 Software mode and its side effects (user test 2026-12-18, `spectrum wheel --only headset|dongle`):
@@ -106,8 +107,43 @@ Voice prompts and battery alerts (v0.4, `src/cue.rs`):
 - `src/wheel.rs`: actions, key names, `send_keys` (scan codes for hotkeys), the press detector.
 - `src/config.rs`: settings file, log, start-with-Windows.
 
+## Security
+
+Reviewed 2026-12-18 (v0.4.1). Spectrum has no network code, opens no ports and needs no admin rights.
+Dependencies: hidapi and Microsoft's `windows` / `windows-sys` crates only.
+
+- **Headset writes:** only the fixed frames from `docs/protocol.md` (mode, brightness, auto shut-off, open
+  lighting, colour). Every command passes `device::command_frame`, which accepts only report 0x02 frames of 4 to
+  64 bytes addressed to the dongle or headset. Unit tests compare each frame with the captured bytes. Writes are
+  refused while iCUE or the Corsair audio service runs (unless `--force`). No firmware commands.
+- **Launch action:** started with `ShellExecute` on its own thread, never through `cmd.exe`. The old
+  `cmd /C start "" <text>` launcher ran anything after `&` as a second command; a live test (`cargo test --
+  --ignored`) checks that this no longer happens.
+- **Settings file:** values with line breaks or control characters are refused when saving and ignored when
+  reading, so one setting cannot inject another. Files over 64 KB are ignored.
+- **Voice files:** at most 16 MB per file and 30 s of decoded audio. The WAV parser bounds-checks every read
+  (fuzz-tested on truncated, mutated and random input); sample rates outside 1-384 kHz are refused, NaN or
+  infinite samples play as silence. The bundled set is only looked for next to the exe, or at the repository root
+  when the exe is in `target\release|debug`; an installed exe never looks two folders up (that could be `C:\`,
+  where any user can create files).
+- **DLL loading:** both exes call `SetDefaultDllDirectories` first, so later DLLs load only from the exe folder
+  and System32, never from the current directory or PATH.
+- **Single instance / `--quit`:** a per-session mutex and window messages without data; only programs in the
+  same desktop session can send them.
+- **Logs:** never contain the headset's ID.
+
+Not covered, by design: anyone who can already write to your `%APPDATA%` (that is, run code as you) can set a
+launch action. That is the feature itself, not an escalation.
+
 ## Verified (2026-12-18, iCUE closed, headset on charge)
 
+- v0.4.1 tests: `cargo test` runs 30 unit tests (frames vs. captures, command frame and reply validation, HID
+  event parsing over every short buffer, WAV parser fuzzing with 70,000 damaged inputs in debug and release
+  builds, settings round trip and injection, launch command splitting, key names, press detector, bundled voice
+  set complete). `cargo test -- --ignored` adds two live tests: every bundled MP3 decodes to 0.3-10 s of
+  non-silent audio, and the launcher runs programs with parameters but not injected commands. Clippy is clean
+  apart from one style note. Live on the headset after hardening: `list`, `battery`, `say`, `micvol`, and the tray
+  app connecting and holding software mode.
 - Build (debug and release), unit tests (action round-trip, press detector, colour parse, defaults).
 - Tray app starts, finds the dongle, sees the headset, shows battery 57-58 % (charging), holds software mode.
 - Quit (`--quit`) restores hardware mode: `spectrum props 03 03` read 1 on the headset and on the dongle.
@@ -124,10 +160,11 @@ Voice prompts and battery alerts (v0.4, `src/cue.rs`):
   the tray app: dongle light stays on, presses work, mute/unmute tones audible and distinct (mute 494 to
   330 Hz falling, unmute 660 to 880 Hz rising; the user approved these pitches).
 
+- Start with Windows after a real sign-in, and the hand-over to iCUE when it starts while Spectrum is
+  connected: verified by the user on 2026-12-18.
+- v0.4 "Say battery level" on the wheel's double press with the bundled voice: verified by the user.
+
 ## Not verified yet
 
-- v0.4 voice prompts and battery alerts in use: "Mic off" / "Mic on" on a boom flip, alerts at the set levels,
-  the user's own WAV files. (`spectrum say mic-off` with the Windows voice ran without errors; whether it was
-  audible was not checked by me.)
-- Start with Windows after a real sign-in, and the hand-over to iCUE when it starts while Spectrum is
-  connected, were both verified by the user on 2026-12-18.
+- "Mic off" / "Mic on" voice prompts on a real boom flip, and battery alerts firing at the set levels.
+- v0.4.1 launch action from a real wheel press (the launcher itself is covered by the live test).

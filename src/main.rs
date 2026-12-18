@@ -178,7 +178,7 @@ fn cmd_color(api: &HidApi, args: &[String]) {
     let mut toggle = false;
     let mut rbuf = [0u8; 64];
     let mut shown = 0;
-    while !secs.is_some_and(|s| start.elapsed() >= Duration::from_secs(s)) {
+    while secs.is_none_or(|s| start.elapsed() < Duration::from_secs(s)) {
         match dev.write(&device::color_frame(r, g, b, toggle)) {
             Ok(n) => {
                 let rn = dev.read_timeout(&mut rbuf, 100).unwrap_or(0);
@@ -542,6 +542,7 @@ fn cmd_wheel(api: &HidApi, args: &[String]) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    spectrum::harden_process();
     let mut args = std::env::args().skip(1);
     let first = args.next();
     let rest: Vec<String> = args.collect();

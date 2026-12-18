@@ -81,6 +81,7 @@ pub const DEFAULT_CONFIG: &str = "# Spectrum wheel press actions. One per line: 
 #           hotkey <keys joined by +>     e.g. hotkey f20   (modifiers: ctrl alt shift win; keys: a-z 0-9 f1-f24)
 #                                         Avoid ctrl+alt combinations: Windows treats them as AltGr and they type characters.
 #           launch <command line>         e.g. launch \"C:\\Program Files\\Spotify\\Spotify.exe\"
+#                                         (quote paths with spaces; runs without a command shell)
 # For Discord, bind the same hotkey in Discord > Settings > Keybinds (Toggle Deafen or Toggle Mute).
 short  = hotkey f20
 long   = mute-master
@@ -145,6 +146,9 @@ pub fn parse_action(text: &str) -> Result<Action, String> {
         "prev-track" => Ok(Action::PrevTrack),
         "say-battery" => Ok(Action::SayBattery),
         "hotkey" => parse_keys(rest).map(Action::Hotkey),
+        // Control characters (line breaks, tabs, NUL) are refused: they could split the saved settings file.
+        "launch" if rest.chars().any(char::is_control) => Err("launch command contains control characters".into()),
+        "launch" if split_command(rest).is_none() => Err("launch command has an unclosed quote".into()),
         "launch" if !rest.is_empty() => Ok(Action::Launch(rest.to_string())),
         "launch" => Err("launch needs a command line".into()),
         _ => Err(format!("unknown action '{t}'")),
@@ -261,18 +265,61 @@ pub fn run_action(a: &Action) -> String {
             format!("hotkey {}", a.argument())
         }
         Action::Launch(cmd) => {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            match std::process::Command::new("cmd")
-                .raw_arg(format!("/C start \"\" {cmd}"))
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-            {
-                Ok(_) => format!("launch {cmd}"),
-                Err(e) => format!("could not launch {cmd}: {e}"),
-            }
+            launch(cmd, SW_SHOWNORMAL);
+            format!("launch {cmd}")
         }
     }
+}
+
+const SW_SHOWNORMAL: i32 = 1;
+
+/// Split a launch command line into the program (quoted or up to the first space) and its parameters.
+/// `"C:\Program Files\App\app.exe" --x` -> (`C:\Program Files\App\app.exe`, `--x`).
+pub fn split_command(cmd: &str) -> Option<(String, String)> {
+    let cmd = cmd.trim();
+    let (file, rest) = if let Some(q) = cmd.strip_prefix('"') {
+        let end = q.find('"')?;
+        (&q[..end], &q[end + 1..])
+    } else {
+        cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""))
+    };
+    let file = file.trim();
+    (!file.is_empty()).then(|| (file.to_string(), rest.trim().to_string()))
+}
+
+/// Start a program, document or URL with the Windows shell (ShellExecute), on its own thread so a slow start
+/// never holds up wheel presses. No command interpreter is involved: `&`, `|` and other shell characters in
+/// the setting are passed to the program as plain text, never run as further commands. Failures are logged.
+pub fn launch(cmd: &str, show: i32) -> std::thread::JoinHandle<Result<(), String>> {
+    let cmd = cmd.to_string();
+    thread::spawn(move || {
+        let r = launch_now(&cmd, show);
+        if let Err(e) = &r {
+            crate::config::log(&format!("could not launch {cmd}: {e}"));
+        }
+        r
+    })
+}
+
+fn launch_now(cmd: &str, show: i32) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let (file, params) = split_command(cmd).ok_or("empty or badly quoted command line")?;
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (verb, file_w, params_w) = (wide("open"), wide(&file), wide(&params));
+    crate::audio::com_init(); // the shell may hand the start to COM-based handlers
+    let h = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file_w.as_ptr(),
+            if params.is_empty() { std::ptr::null() } else { params_w.as_ptr() },
+            std::ptr::null(),
+            show,
+        )
+    };
+    // ShellExecute returns a value above 32 on success, an error code otherwise.
+    let code = h as isize;
+    if code > 32 { Ok(()) } else { Err(format!("ShellExecute error {code}")) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -366,6 +413,90 @@ mod tests {
         for s in ["none", "mute-master", "play-pause", "say-battery", "hotkey f20", "hotkey ctrl+shift+d", "launch notepad.exe"] {
             assert_eq!(parse_action(s).unwrap().to_config(), s);
         }
+    }
+
+    #[test]
+    fn key_names_round_trip() {
+        let mut names: Vec<String> = (1..=24).map(|n| format!("f{n}")).collect();
+        names.extend(('a'..='z').chain('0'..='9').map(String::from));
+        names.extend(["ctrl", "alt", "shift", "win"].map(String::from));
+        for n in names {
+            let vk = parse_vk(&n).unwrap_or_else(|| panic!("{n} not parsed"));
+            assert_eq!(vk_name(vk), n);
+        }
+        for bad in ["", "f0", "f25", "f99999", "ctrl+", "é", "aa", "-1"] {
+            assert!(parse_vk(bad).is_none() || bad.is_empty(), "{bad:?} accepted");
+        }
+        assert!(parse_keys("ctrl+").is_err());
+        assert!(parse_keys("").is_err());
+    }
+
+    #[test]
+    fn launch_command_split() {
+        let s = |c: &str| split_command(c);
+        assert_eq!(s("notepad.exe"), Some(("notepad.exe".into(), "".into())));
+        assert_eq!(s("  notepad.exe   a.txt  "), Some(("notepad.exe".into(), "a.txt".into())));
+        assert_eq!(
+            s(r#""C:\Program Files\App\app.exe" --x "y z""#),
+            Some((r"C:\Program Files\App\app.exe".into(), r#"--x "y z""#.into()))
+        );
+        assert_eq!(s("spotify:"), Some(("spotify:".into(), "".into())));
+        assert_eq!(s(r#""unclosed"#), None);
+        assert_eq!(s(r#""""#), None);
+        assert_eq!(s(""), None);
+        // Shell characters stay inside the parameters; they are never a second command.
+        assert_eq!(s("app.exe & calc.exe"), Some(("app.exe".into(), "& calc.exe".into())));
+    }
+
+    #[test]
+    fn launch_rejects_control_characters_and_bad_quotes() {
+        assert!(parse_action("launch notepad.exe\nshort = launch calc.exe").is_err());
+        assert!(parse_action("launch a\rb").is_err());
+        assert!(parse_action("launch a\u{0}b").is_err());
+        assert!(parse_action("launch \"C:\\x").is_err());
+        assert!(parse_action("launch").is_err());
+        assert!(parse_action("launch    ").is_err());
+        assert!(parse_action("bogus").is_err());
+        assert_eq!(parse_action("  LAUNCH   x.exe  ").unwrap(), Action::Launch("x.exe".into()));
+    }
+
+    /// Runs real programs (hidden windows): `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn launch_runs_program_without_a_shell() {
+        let dir = std::env::temp_dir().join(format!("spectrum-launch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok.txt");
+        let pwned = dir.join("pwned.txt");
+        let cmd = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
+        const SW_HIDE: i32 = 0;
+        // Parameters reach the program: cmd itself writes ok.txt.
+        let r = launch(&format!("\"{cmd}\" /c echo ok> \"{}\"", ok.display()), SW_HIDE).join().unwrap();
+        assert_eq!(r, Ok(()));
+        // The old `cmd /C start "" <text>` launcher ran everything after `&` as a second command. Now the whole
+        // text after the program goes to where.exe as its arguments, so nothing else runs.
+        let inj = format!(r#"C:\Windows\System32\where.exe /q x & "{cmd}" /c echo pwned> "{}""#, pwned.display());
+        let _ = launch(&inj, SW_HIDE).join().unwrap();
+        assert!(launch("C:\\definitely\\missing\\program.exe", SW_HIDE).join().unwrap().is_err());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(ok.exists(), "program with parameters did not run");
+        assert!(!pwned.exists(), "text after & ran as a command");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_press_suppresses_short_and_double() {
+        let ms = Duration::from_millis;
+        let mut d = PressDetector::new(ms(60), ms(150), true);
+        d.button(true);
+        thread::sleep(ms(80));
+        assert_eq!(d.tick(), Some(Press::Long));
+        assert_eq!(d.tick(), None); // fires once while held
+        assert_eq!(d.button(false), None);
+        thread::sleep(ms(170));
+        assert_eq!(d.tick(), None); // no stray short after a long press
+        // A release with no press before it is ignored.
+        assert_eq!(d.button(false), None);
     }
 
     #[test]
