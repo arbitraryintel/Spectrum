@@ -24,8 +24,11 @@ other assets are used.
 - **Wheel press actions** for a short press, a long press and a double press: mute speakers, play/pause, next
   or previous track, say the battery level, a hotkey (sent as hardware scan codes, so apps like Discord see it) or launching a program.
 - **Voice prompts:** "Mic off" / "Mic on" when the mic boom is flipped (or two short tones), and spoken
-  "Battery low" / "Battery critical" alerts at levels you choose. Uses the Windows voice, or your own WAV or MP3
-  files in `%APPDATA%\Spectrum\voice\` (`mic-off`, `mic-on`, `battery-low`, `battery-critical`).
+  "Battery low" / "Battery critical" alerts at levels you choose, and a wheel action that speaks the exact
+  battery level ("Battery 73 percent, charging"). Spectrum ships a recorded voice set in `voice\` (made with
+  [ElevenLabs](https://elevenlabs.io)). To use your own, put WAV or MP3 files with the same names in
+  `%APPDATA%\Spectrum\voice\`; they replace the bundled ones file by file. Without either, the Windows voice
+  speaks.
 - **Start with Windows**, single instance, and a clean hand-over: when iCUE starts, Spectrum lets go of the
   headset and waits.
 
