@@ -1,0 +1,11 @@
+# Build output
+/target/
+
+# USB captures and property dumps of the user's own headset: large, and they contain the
+# headset's serial-like ID. Keep them local.
+/captures/
+
+# Local tooling and setup leftovers (not part of Spectrum)
+/_verify/
+/setup-output*.txt
+/.claude/settings.local.json

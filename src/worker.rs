@@ -1,0 +1,554 @@
+//! Background thread that owns the dongle: connects (refusing while iCUE runs), polls battery, holds the
+//! headset in software mode when needed (wheel presses, custom colour), sends colour frames, runs wheel
+//! press actions, applies settings, and restores hardware mode when it stops.
+
+use crate::config::log;
+use crate::device::{self, Battery, DONGLE, Event, HEADSET, prop};
+use crate::wheel::{Actions, Press, PressDetector, run_action};
+use hidapi::{HidApi, HidDevice};
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub enum Cmd {
+    SetBrightness(u16),
+    /// None = off, Some(minutes) = on with that timeout.
+    SetAutoOff(Option<u32>),
+    /// None = leave the logo to the headset (white).
+    SetColor(Option<(u8, u8, u8)>),
+    SetWheel { enabled: bool, actions: Actions },
+    /// Play our own mute / unmute tones while holding software mode.
+    SetMuteTones(bool),
+    Quit,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Link {
+    #[default]
+    Starting,
+    /// iCUE or the Corsair audio service is running (process names).
+    Blocked(Vec<String>),
+    NoDongle(String),
+    /// Dongle present, headset off or out of range.
+    HeadsetOff,
+    Connected,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub link: Link,
+    pub battery: Option<Battery>,
+    /// Percent.
+    pub brightness: Option<u16>,
+    /// (enabled, timeout ms).
+    pub auto_off: Option<(bool, u32)>,
+    pub mic_muted: Option<bool>,
+    /// True while we hold the headset in software mode.
+    pub software_mode: bool,
+    /// Last thing that happened, for the settings window.
+    pub last: String,
+}
+
+pub type Shared = Arc<Mutex<Status>>;
+
+const BATTERY_EVERY: Duration = Duration::from_secs(30);
+const MODE_CHECK_EVERY: Duration = Duration::from_secs(1);
+const COLOR_EVERY: Duration = Duration::from_millis(400);
+const RETRY_EVERY: Duration = Duration::from_secs(3);
+const CONFLICT_CHECK_EVERY: Duration = Duration::from_secs(10);
+const LONG_PRESS: Duration = Duration::from_millis(500);
+const DOUBLE_GAP: Duration = Duration::from_millis(300);
+
+struct Conn {
+    cmd: HidDevice,
+    events: HidDevice,
+}
+
+struct Worker {
+    status: Shared,
+    notify: Box<dyn Fn() + Send>,
+    force: bool,
+    api: Option<HidApi>,
+    conn: Option<Conn>,
+    headset_ok: bool,
+    /// We put the dongle / headset in software mode and must restore it.
+    dongle_sw: bool,
+    holding: bool,
+    lighting_open: bool,
+    color: Option<(u8, u8, u8)>,
+    wheel_enabled: bool,
+    actions: Actions,
+    mute_tones: bool,
+    detector: PressDetector,
+    toggle: bool,
+    last_try: Option<Instant>,
+    last_mode_check: Instant,
+    last_battery: Option<Instant>,
+    last_color: Instant,
+    last_conflict_check: Instant,
+    hold_retry: Option<Instant>,
+}
+
+/// Start the worker. `notify` is called (from the worker thread) whenever the status changes.
+pub fn spawn(force: bool, notify: Box<dyn Fn() + Send>) -> (mpsc::Sender<Cmd>, Shared, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel();
+    let status: Shared = Arc::new(Mutex::new(Status::default()));
+    let st = status.clone();
+    let handle = thread::Builder::new()
+        .name("spectrum-device".into())
+        .spawn(move || {
+            let mut w = Worker {
+                status: st,
+                notify,
+                force,
+                api: None,
+                conn: None,
+                headset_ok: false,
+                dongle_sw: false,
+                holding: false,
+                lighting_open: false,
+                color: None,
+                wheel_enabled: false,
+                actions: Actions::default(),
+                mute_tones: true,
+                detector: PressDetector::new(LONG_PRESS, DOUBLE_GAP, false),
+                toggle: false,
+                last_try: None,
+                last_mode_check: Instant::now(),
+                last_battery: None,
+                last_color: Instant::now(),
+                last_conflict_check: Instant::now(),
+                hold_retry: None,
+            };
+            w.run(rx);
+        })
+        .expect("spawn worker");
+    (tx, status, handle)
+}
+
+impl Worker {
+    fn update(&self, f: impl FnOnce(&mut Status)) {
+        if let Ok(mut s) = self.status.lock() {
+            f(&mut s);
+        }
+        (self.notify)();
+    }
+
+    fn note(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        log(&msg);
+        self.update(|s| s.last = msg);
+    }
+
+    fn want_hold(&self) -> bool {
+        self.wheel_enabled || self.color.is_some()
+    }
+
+    fn run(&mut self, rx: mpsc::Receiver<Cmd>) {
+        log("worker started");
+        loop {
+            // Commands. While disconnected, wait on the channel instead of spinning.
+            let wait = if self.conn.is_none() { Duration::from_millis(200) } else { Duration::ZERO };
+            let first = if wait.is_zero() { rx.try_recv().ok() } else { rx.recv_timeout(wait).ok() };
+            let mut cmds: Vec<Cmd> = first.into_iter().collect();
+            while let Ok(c) = rx.try_recv() {
+                cmds.push(c);
+            }
+            let mut quit = false;
+            for c in cmds {
+                match c {
+                    Cmd::Quit => quit = true,
+                    other => self.handle(other),
+                }
+            }
+            if quit {
+                self.release();
+                log("worker stopped");
+                return;
+            }
+
+            if self.conn.is_none() {
+                self.try_connect();
+                continue;
+            }
+            self.tick();
+        }
+    }
+
+    fn try_connect(&mut self) {
+        if self.last_try.is_some_and(|t| t.elapsed() < RETRY_EVERY) {
+            return;
+        }
+        self.last_try = Some(Instant::now());
+        let conflicts = device::running_conflicts();
+        if !conflicts.is_empty() && !self.force {
+            let changed = self.status.lock().map(|s| s.link != Link::Blocked(conflicts.clone())).unwrap_or(true);
+            if changed {
+                log(&format!("waiting: conflicting programs running: {}", conflicts.join(", ")));
+                self.update(|s| {
+                    s.link = Link::Blocked(conflicts);
+                    s.battery = None;
+                });
+            }
+            return;
+        }
+        let api = match self.api.as_mut() {
+            Some(api) => {
+                let _ = api.refresh_devices();
+                api
+            }
+            None => match HidApi::new() {
+                Ok(a) => self.api.insert(a),
+                Err(e) => {
+                    self.update(|s| s.link = Link::NoDongle(format!("HID error: {e}")));
+                    return;
+                }
+            },
+        };
+        let conn = device::open_command(api).and_then(|cmd| device::open_events(api).map(|events| Conn { cmd, events }));
+        match conn {
+            Ok(c) => {
+                log("dongle connected");
+                // v0.2 put the dongle in software mode too (its light goes off). If an earlier run left it
+                // there, put it back in hardware mode.
+                if let Ok(r) = device::transact(&c.cmd, &[0x02, DONGLE, 0x02, prop::MODE]) {
+                    if r[3] == 0 && r[4] == device::MODE_SOFTWARE {
+                        match device::set_mode(&c.cmd, DONGLE, false) {
+                            Ok(()) => log("dongle was left in software mode; restored hardware mode"),
+                            Err(e) => log(&format!("dongle hardware mode failed: {e}")),
+                        }
+                    }
+                }
+                self.conn = Some(c);
+                self.headset_ok = false;
+                self.holding = false;
+                self.dongle_sw = false;
+                self.lighting_open = false;
+                self.last_battery = None;
+                self.last_mode_check = Instant::now() - MODE_CHECK_EVERY;
+                self.update(|s| s.link = Link::HeadsetOff);
+            }
+            Err(e) => {
+                let changed = self.status.lock().map(|s| s.link != Link::NoDongle(e.clone())).unwrap_or(true);
+                if changed {
+                    log(&e);
+                    self.update(|s| {
+                        s.link = Link::NoDongle(e);
+                        s.battery = None;
+                    });
+                }
+            }
+        }
+    }
+
+    /// The dongle went away (write/read error): drop the connection and retry later.
+    fn lost_dongle(&mut self, why: &str) {
+        log(&format!("dongle lost: {why}"));
+        self.conn = None;
+        self.headset_ok = false;
+        self.holding = false;
+        self.dongle_sw = false;
+        self.lighting_open = false;
+        self.last_try = None;
+        self.update(|s| {
+            s.link = Link::NoDongle("Dongle not found".into());
+            s.battery = None;
+            s.software_mode = false;
+        });
+    }
+
+    fn lost_headset(&mut self) {
+        if self.headset_ok {
+            log("headset not responding (off or out of range)");
+        }
+        self.headset_ok = false;
+        self.holding = false;
+        self.lighting_open = false;
+        self.update(|s| {
+            s.link = Link::HeadsetOff;
+            s.battery = None;
+            s.software_mode = false;
+            s.mic_muted = None;
+        });
+    }
+
+    fn tick(&mut self) {
+        // Events (20 ms timeout paces the loop).
+        let mut buf = [0u8; 64];
+        let read = self.conn.as_ref().map(|c| c.events.read_timeout(&mut buf, 20));
+        match read {
+            Some(Ok(n)) if n > 0 => {
+                if let Some(ev) = device::parse_event(&buf[..n]) {
+                    self.on_event(ev);
+                }
+            }
+            Some(Err(e)) => return self.lost_dongle(&format!("event read: {e}")),
+            _ => {}
+        }
+        if let Some(p) = self.detector.tick() {
+            self.on_press(p);
+        }
+
+        // iCUE (or its services) started while we are connected: hand the dongle back and wait.
+        if !self.force && self.last_conflict_check.elapsed() >= CONFLICT_CHECK_EVERY {
+            self.last_conflict_check = Instant::now();
+            let conflicts = device::running_conflicts();
+            if !conflicts.is_empty() {
+                log(&format!("conflicting programs started ({}); releasing the headset", conflicts.join(", ")));
+                self.release();
+                self.lost_dongle("iCUE started");
+                self.update(|s| s.link = Link::Blocked(conflicts));
+                return;
+            }
+        }
+
+        // Headset presence and software mode, about once a second.
+        if self.last_mode_check.elapsed() >= MODE_CHECK_EVERY {
+            self.last_mode_check = Instant::now();
+            self.check_headset();
+        }
+        if self.conn.is_none() {
+            return;
+        }
+
+        // Hold or release software mode when the wanted state changes.
+        // (At most once a second, so a rejected mode SET is not retried in a tight loop.)
+        if self.headset_ok
+            && self.want_hold() != self.holding
+            && self.hold_retry.is_none_or(|t| t.elapsed() >= MODE_CHECK_EVERY)
+        {
+            self.hold_retry = Some(Instant::now());
+            if self.want_hold() { self.enter_software() } else { self.leave_software() }
+        }
+
+        // Colour keep-alive frames.
+        if let (true, Some((r, g, b))) = (self.headset_ok && self.holding, self.color) {
+            if self.last_color.elapsed() >= COLOR_EVERY {
+                self.last_color = Instant::now();
+                if !self.lighting_open {
+                    match device::open_lighting(&self.conn.as_ref().unwrap().cmd) {
+                        Ok(_) => self.lighting_open = true,
+                        Err(e) => log(&format!("open lighting failed: {e}")),
+                    }
+                }
+                self.toggle = !self.toggle;
+                let frame = device::color_frame(r, g, b, self.toggle);
+                let c = &self.conn.as_ref().unwrap().cmd;
+                if let Err(e) = c.write(&frame) {
+                    return self.lost_dongle(&format!("colour write: {e}"));
+                }
+                // Drain the status reply so the input queue doesn't fill.
+                let mut rb = [0u8; 64];
+                let _ = c.read_timeout(&mut rb, 30);
+            }
+        }
+
+        // Battery.
+        if self.headset_ok && self.last_battery.is_none_or(|t| t.elapsed() >= BATTERY_EVERY) {
+            self.read_battery();
+        }
+    }
+
+    fn check_headset(&mut self) {
+        let Some(c) = self.conn.as_ref() else { return };
+        match device::transact(&c.cmd, &[0x02, HEADSET, 0x02, prop::MODE]) {
+            Ok(r) if r[3] == 0 => {
+                if !self.headset_ok {
+                    self.headset_ok = true;
+                    log("headset connected");
+                    if self.want_hold() {
+                        self.enter_software();
+                    }
+                    self.read_all();
+                    self.update(|s| s.link = Link::Connected);
+                } else if self.holding && r[4] != device::MODE_SOFTWARE {
+                    log(&format!("headset left software mode (value {}); setting it again", r[4]));
+                    self.enter_software();
+                }
+            }
+            // A write/read error means the dongle itself is gone (unplugged).
+            Err(e) if e.starts_with("write error") || e.starts_with("read error") => self.lost_dongle(&e),
+            // Otherwise the dongle answered but the headset did not: off or out of range.
+            Ok(_) | Err(_) => {
+                if self.headset_ok {
+                    self.lost_headset();
+                }
+            }
+        }
+    }
+
+    /// Only the headset goes into software mode: that is enough for wheel presses and colour (user test
+    /// 2026-12-18), and leaving the dongle in hardware mode keeps its status light on.
+    fn enter_software(&mut self) {
+        let Some(c) = self.conn.as_ref() else { return };
+        match device::set_mode(&c.cmd, HEADSET, true) {
+            Ok(()) => {
+                if !self.holding {
+                    log("holding software mode");
+                }
+                self.holding = true;
+                // The lighting handle may not survive a mode change: open it again before the next frame.
+                self.lighting_open = false;
+                self.update(|s| s.software_mode = true);
+            }
+            Err(e) => log(&format!("headset software mode failed: {e}")),
+        }
+    }
+
+    fn leave_software(&mut self) {
+        if let Some(c) = self.conn.as_ref() {
+            if let Err(e) = device::set_mode(&c.cmd, HEADSET, false) {
+                log(&format!("headset hardware mode failed: {e}"));
+            }
+            if self.dongle_sw {
+                if let Err(e) = device::set_mode(&c.cmd, DONGLE, false) {
+                    log(&format!("dongle hardware mode failed: {e}"));
+                }
+            }
+        }
+        if self.holding || self.dongle_sw {
+            log("back to hardware mode");
+        }
+        self.holding = false;
+        self.dongle_sw = false;
+        self.lighting_open = false;
+        self.update(|s| s.software_mode = false);
+    }
+
+    /// On quit: restore hardware mode if we changed it.
+    fn release(&mut self) {
+        if self.conn.is_some() && (self.holding || self.dongle_sw) {
+            self.leave_software();
+        }
+    }
+
+    fn read_battery(&mut self) {
+        self.last_battery = Some(Instant::now());
+        let Some(c) = self.conn.as_ref() else { return };
+        match device::read_battery(&c.cmd) {
+            Ok(b) => self.update(|s| s.battery = Some(b)),
+            Err(e) => log(&format!("battery read failed: {e}")),
+        }
+    }
+
+    fn read_all(&mut self) {
+        self.read_battery();
+        // Brightness reads 0 in hardware mode; it reads the real value in software mode.
+        let br = self.with_software(|c| device::read_brightness(c)).ok();
+        let Some(c) = self.conn.as_ref() else { return };
+        let ao = device::read_auto_off(&c.cmd).ok();
+        self.update(|s| {
+            s.brightness = br;
+            s.auto_off = ao;
+        });
+    }
+
+    fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Wheel(down) => {
+                if self.wheel_enabled {
+                    if let Some(p) = self.detector.button(down) {
+                        self.on_press(p);
+                    }
+                }
+            }
+            Event::MicMuted(m) => {
+                let changed = self.status.lock().map(|s| s.mic_muted != Some(m)).unwrap_or(true);
+                // In software mode the headset plays no cue of its own, so play ours.
+                if changed && self.holding && self.mute_tones {
+                    crate::tone::play_mute_cue(m);
+                }
+                self.update(|s| s.mic_muted = Some(m));
+            }
+            Event::BatteryChanged => self.last_battery = None,
+            Event::HeadsetGone => {
+                if self.headset_ok {
+                    self.lost_headset();
+                }
+            }
+        }
+    }
+
+    fn on_press(&mut self, p: Press) {
+        if !self.wheel_enabled {
+            return;
+        }
+        let a = match p {
+            Press::Short => &self.actions.short,
+            Press::Long => &self.actions.long,
+            Press::Double => &self.actions.double,
+        };
+        let did = run_action(a);
+        self.note(format!("{} press: {did}", p.name()));
+    }
+
+    /// Run a SET that needs software mode: enter it for the write if we are not holding it, then leave again.
+    fn with_software<T>(&mut self, f: impl FnOnce(&HidDevice) -> Result<T, String>) -> Result<T, String> {
+        if !self.headset_ok {
+            return Err("headset not connected".into());
+        }
+        let temporary = !self.holding;
+        let c = &self.conn.as_ref().ok_or("dongle not connected")?.cmd;
+        if temporary {
+            device::set_mode(c, HEADSET, true)?;
+        }
+        let r = f(c);
+        if temporary {
+            let _ = device::set_mode(c, HEADSET, false);
+        }
+        r
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Quit => {}
+            Cmd::SetBrightness(p) => {
+                let r = self.with_software(|c| {
+                    device::write_brightness(c, p)?;
+                    thread::sleep(Duration::from_millis(100));
+                    device::read_brightness(c)
+                });
+                match r {
+                    Ok(v) => {
+                        self.update(|s| s.brightness = Some(v));
+                        self.note(format!("brightness set to {v}%"));
+                    }
+                    Err(e) => self.note(format!("brightness not set: {e}")),
+                }
+            }
+            Cmd::SetAutoOff(m) => {
+                let r = self.with_software(|c| {
+                    device::write_auto_off(c, m)?;
+                    thread::sleep(Duration::from_millis(100));
+                    device::read_auto_off(c)
+                });
+                match r {
+                    Ok(v) => {
+                        self.update(|s| s.auto_off = Some(v));
+                        self.note(match v {
+                            (true, ms) => format!("auto shut-off on, {} min", ms / 60_000),
+                            (false, _) => "auto shut-off off".to_string(),
+                        });
+                    }
+                    Err(e) => self.note(format!("auto shut-off not set: {e}")),
+                }
+            }
+            Cmd::SetColor(c) => {
+                self.hold_retry = None;
+                if c.is_none() && self.color.is_some() {
+                    log("custom colour off (the headset returns to white by itself)");
+                }
+                self.color = c;
+            }
+            Cmd::SetWheel { enabled, actions } => {
+                self.hold_retry = None;
+                self.detector = PressDetector::new(LONG_PRESS, DOUBLE_GAP, actions.double != crate::wheel::Action::None);
+                self.wheel_enabled = enabled;
+                self.actions = actions;
+            }
+            Cmd::SetMuteTones(on) => self.mute_tones = on,
+        }
+    }
+}

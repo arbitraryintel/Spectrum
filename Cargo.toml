@@ -1,0 +1,48 @@
+﻿[package]
+name = "spectrum"
+version = "0.3.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+# Console tool: protocol diagnostics (`spectrum list`, `battery`, `wheel`, ...).
+[[bin]]
+name = "spectrum"
+path = "src/main.rs"
+
+# Tray app with the settings window (GUI subsystem, no console window).
+[[bin]]
+name = "spectrum-tray"
+path = "src/bin/spectrum-tray.rs"
+
+[dependencies]
+hidapi = "2.6.7"
+windows-sys = { version = "0.101.0", features = [
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_Graphics_Gdi",
+] }
+# COM audio API (mic volume) only.
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_FunctionDiscovery",
+] }
