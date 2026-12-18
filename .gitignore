@@ -5,6 +5,10 @@
 # headset's serial-like ID. Keep them local.
 /captures/
 
+# The user's own voice prompt recordings (generated with their ElevenLabs account).
+# Spectrum falls back to Windows speech without them.
+/voice/
+
 # Local tooling and setup leftovers (not part of Spectrum)
 /_verify/
 /setup-output*.txt

@@ -2,7 +2,8 @@
 //! headset in software mode when needed (wheel presses, custom colour), sends colour frames, runs wheel
 //! press actions, applies settings, and restores hardware mode when it stops.
 
-use crate::config::log;
+use crate::config::{MuteCue, log};
+use crate::cue::{self, Voice};
 use crate::device::{self, Battery, DONGLE, Event, HEADSET, prop};
 use crate::wheel::{Actions, Press, PressDetector, run_action};
 use hidapi::{HidApi, HidDevice};
@@ -19,8 +20,9 @@ pub enum Cmd {
     /// None = leave the logo to the headset (white).
     SetColor(Option<(u8, u8, u8)>),
     SetWheel { enabled: bool, actions: Actions },
-    /// Play our own mute / unmute tones while holding software mode.
-    SetMuteTones(bool),
+    /// What to play on mute / unmute while holding software mode, and the battery alert levels
+    /// (low %, critical %) or None for no alerts.
+    SetCues { mute: MuteCue, alerts: Option<(u8, u8)> },
     Quit,
 }
 
@@ -80,7 +82,10 @@ struct Worker {
     color: Option<(u8, u8, u8)>,
     wheel_enabled: bool,
     actions: Actions,
-    mute_tones: bool,
+    mute_cue: MuteCue,
+    alerts: Option<(u8, u8)>,
+    /// Battery alert already given in this discharge: 0 none, 1 low, 2 critical.
+    alerted: u8,
     detector: PressDetector,
     toggle: bool,
     last_try: Option<Instant>,
@@ -112,7 +117,9 @@ pub fn spawn(force: bool, notify: Box<dyn Fn() + Send>) -> (mpsc::Sender<Cmd>, S
                 color: None,
                 wheel_enabled: false,
                 actions: Actions::default(),
-                mute_tones: true,
+                mute_cue: MuteCue::Voice,
+                alerts: Some((crate::config::DEFAULT_LOW, crate::config::DEFAULT_CRITICAL)),
+                alerted: 0,
                 detector: PressDetector::new(LONG_PRESS, DOUBLE_GAP, false),
                 toggle: false,
                 last_try: None,
@@ -428,8 +435,33 @@ impl Worker {
         self.last_battery = Some(Instant::now());
         let Some(c) = self.conn.as_ref() else { return };
         match device::read_battery(&c.cmd) {
-            Ok(b) => self.update(|s| s.battery = Some(b)),
+            Ok(b) => {
+                self.battery_alert(&b);
+                self.update(|s| s.battery = Some(b));
+            }
             Err(e) => log(&format!("battery read failed: {e}")),
+        }
+    }
+
+    /// Speak "Battery low" / "Battery critical" once when the level (on battery) falls to a threshold.
+    /// Re-armed by charging, or when the level is back 2 % above the threshold.
+    fn battery_alert(&mut self, b: &Battery) {
+        let Some((low, critical)) = self.alerts else { return };
+        if b.state != device::BATTERY_DISCHARGING {
+            self.alerted = 0;
+            return;
+        }
+        let (low, critical) = (low as u32 * 10, critical as u32 * 10); // tenths of a percent
+        let level = if b.tenths <= critical { 2 } else if b.tenths <= low { 1 } else { 0 };
+        if level > self.alerted {
+            self.alerted = level;
+            let v = if level == 2 { Voice::BatteryCritical } else { Voice::BatteryLow };
+            log(&format!("battery {:.1} %: {}", b.percent(), v.phrase().to_lowercase()));
+            cue::play_voice(v);
+        } else if self.alerted == 2 && b.tenths > critical + 20 {
+            self.alerted = level;
+        } else if self.alerted == 1 && b.tenths > low + 20 {
+            self.alerted = 0;
         }
     }
 
@@ -457,8 +489,12 @@ impl Worker {
             Event::MicMuted(m) => {
                 let changed = self.status.lock().map(|s| s.mic_muted != Some(m)).unwrap_or(true);
                 // In software mode the headset plays no cue of its own, so play ours.
-                if changed && self.holding && self.mute_tones {
-                    crate::tone::play_mute_cue(m);
+                if changed && self.holding {
+                    match self.mute_cue {
+                        MuteCue::Off => {}
+                        MuteCue::Tone => cue::play_mute_tone(m),
+                        MuteCue::Voice => cue::play_voice(if m { Voice::MicOff } else { Voice::MicOn }),
+                    }
                 }
                 self.update(|s| s.mic_muted = Some(m));
             }
@@ -480,7 +516,16 @@ impl Worker {
             Press::Long => &self.actions.long,
             Press::Double => &self.actions.double,
         };
-        let did = run_action(a);
+        let did = if *a == crate::wheel::Action::SayBattery {
+            let b = self.status.lock().ok().and_then(|s| s.battery);
+            cue::play_battery_level(b.map(|b| (b.percent(), b.charging())));
+            match b {
+                Some(b) => format!("said battery {:.0} %", b.percent()),
+                None => "battery level not known yet".into(),
+            }
+        } else {
+            run_action(a)
+        };
         self.note(format!("{} press: {did}", p.name()));
     }
 
@@ -548,7 +593,15 @@ impl Worker {
                 self.wheel_enabled = enabled;
                 self.actions = actions;
             }
-            Cmd::SetMuteTones(on) => self.mute_tones = on,
+            Cmd::SetCues { mute, alerts } => {
+                self.mute_cue = mute;
+                if alerts != self.alerts {
+                    // New levels: judge the battery against them now.
+                    self.alerts = alerts;
+                    self.alerted = 0;
+                    self.last_battery = None;
+                }
+            }
         }
     }
 }

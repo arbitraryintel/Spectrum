@@ -1,4 +1,4 @@
-﻿//! Spectrum command-line tool: protocol diagnostics for the Corsair HS80 RGB Wireless headset and its dongle.
+//! Spectrum command-line tool: protocol diagnostics for the Corsair HS80 RGB Wireless headset and its dongle.
 //! The tray app is `spectrum-tray.exe`; close it before using the commands that write.
 //!
 //!   spectrum list             enumerate HS80 / dongle HID interfaces (no device opened)
@@ -10,7 +10,8 @@
 //!   spectrum brightness [0-100] [--force]   read (no value) or WRITE the LED brightness
 //!   spectrum color <r> <g> <b> [--secs N] [--force]   WRITES lighting frames
 //!   spectrum micvol [0-100 | <dB>dB]   read or set the headset mic volume through Windows
-//!   spectrum tone mute|unmute   play Spectrum's own mute / unmute cue on the headset
+//!   spectrum tone mute|unmute   play Spectrum's own mute / unmute tones on the headset
+//!   spectrum say mic-off|mic-on|battery-low|battery-critical   play a voice prompt on the headset
 //!   spectrum wheel [--config wheel.cfg] [--secs N] [--long MS] [--dbl MS] [--only dongle] [--both] [--force]
 //!                             run wheel press actions (headset-only software mode unless told otherwise)
 //!   spectrum wheelkeys [secs]   measure wheel HID events vs Windows volume keys (passive)
@@ -456,6 +457,7 @@ fn cmd_wheel(api: &HidApi, args: &[String]) {
     let dbl = Duration::from_millis(opt("--dbl").and_then(|s| s.parse().ok()).unwrap_or(300));
     let cfg_path = opt("--config").cloned().unwrap_or_else(|| "wheel.cfg".to_string());
     let actions = wheel::load_wheel_config(&cfg_path);
+    spectrum::cue::set_voice_dir(spectrum::config::Settings::load().voice_dir);
     let mut detector = PressDetector::new(long, dbl, actions.double != wheel::Action::None);
 
     let events = match device::open_events(api) {
@@ -501,7 +503,7 @@ fn cmd_wheel(api: &HidApi, args: &[String]) {
             Some(device::Event::MicMuted(m)) => {
                 println!("mic {}", if m { "muted (boom up)" } else { "live (boom down)" });
                 if use_headset && !has(args, "--no-tones") {
-                    spectrum::tone::play_mute_cue(m); // the headset is silent in software mode
+                    spectrum::cue::play_mute_tone(m); // the headset is silent in software mode
                 }
             }
             _ => {}
@@ -512,7 +514,14 @@ fn cmd_wheel(api: &HidApi, args: &[String]) {
                 wheel::Press::Long => &actions.long,
                 wheel::Press::Double => &actions.double,
             };
-            println!("{} press: {}", p.name(), run_action(a));
+            let did = if *a == wheel::Action::SayBattery {
+                let b = device::read_battery(&cmd).ok();
+                spectrum::cue::play_battery_level(b.map(|b| (b.percent(), b.charging())));
+                b.map_or("battery level not readable".into(), |b| format!("said battery {:.0} %", b.percent()))
+            } else {
+                run_action(a)
+            };
+            println!("{} press: {did}", p.name());
         }
         // The headset drops out of software mode by itself: check about once a second and set it again.
         if use_headset && last_check.elapsed() >= Duration::from_secs(1) {
@@ -562,12 +571,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `spectrum tone mute|unmute`: play Spectrum's own mute cue on the headset (audio only, no HID).
         match rest.first().map(String::as_str) {
             Some(w @ ("mute" | "unmute")) => {
-                spectrum::tone::play_mute_cue(w == "mute");
+                spectrum::cue::play_mute_tone(w == "mute");
                 // The cue plays on its own thread; give it time to finish before the process exits.
                 std::thread::sleep(Duration::from_millis(600));
-                println!("played the {w} cue (see spectrum.log if nothing was heard)");
+                println!("played the {w} tones (see spectrum.log if nothing was heard)");
             }
             _ => eprintln!("usage: spectrum tone mute|unmute"),
+        }
+        return Ok(());
+    }
+    if first.as_deref() == Some("say") {
+        // `spectrum say mic-off|mic-on|battery-low|battery-critical`: play a voice prompt on the headset.
+        use spectrum::cue::{self, Voice};
+        cue::set_voice_dir(spectrum::config::Settings::load().voice_dir);
+        if rest.first().map(String::as_str) == Some("battery") {
+            // `spectrum say battery <percent> [charging]`: the wheel's "Say battery level" at a given level.
+            let Some(pct) = rest.get(1).and_then(|s| s.parse::<f32>().ok()) else {
+                eprintln!("usage: spectrum say battery <percent> [charging]");
+                return Ok(());
+            };
+            let charging = rest.get(2).map(String::as_str) == Some("charging");
+            spectrum::audio::com_init();
+            match cue::battery_level_samples(Some((pct, charging))) {
+                Ok((s, rate)) => {
+                    cue::play_battery_level(Some((pct, charging)));
+                    std::thread::sleep(Duration::from_millis(s.len() as u64 * 1000 / rate as u64 + 500));
+                    println!("said battery {pct:.0} %{}", if charging { ", charging" } else { "" });
+                }
+                Err(e) => eprintln!("could not make the battery prompt: {e}"),
+            }
+            return Ok(());
+        }
+        match rest.first().and_then(|s| Voice::from_name(s)) {
+            Some(v) => {
+                spectrum::audio::com_init();
+                let source = v.file().map_or("the Windows voice".into(), |f| f.display().to_string());
+                match cue::voice_samples(v) {
+                    Ok((s, rate)) => {
+                        cue::play_voice(v);
+                        // Plays on its own thread: wait for it before the process exits.
+                        std::thread::sleep(Duration::from_millis(s.len() as u64 * 1000 / rate as u64 + 500));
+                        println!("said '{}' from {source}", v.phrase());
+                    }
+                    Err(e) => eprintln!("could not make '{}': {e}", v.phrase()),
+                }
+            }
+            None => eprintln!("usage: spectrum say mic-off|mic-on|battery-low|battery-critical"),
         }
         return Ok(());
     }
@@ -588,7 +637,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cmd_listen(&api, secs, changes)
         }
         Some(other) => eprintln!(
-            "unknown command '{other}' (use: list | describe | listen | battery | props | autooff | brightness | color | micvol | tone | wheel | wheelkeys | sendkeys)"
+            "unknown command '{other}' (use: list | describe | listen | battery | props | autooff | brightness | color | micvol | tone | say | wheel | wheelkeys | sendkeys)"
         ),
     }
     Ok(())

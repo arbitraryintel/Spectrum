@@ -16,8 +16,61 @@ pub struct Settings {
     /// Hold the headset in software mode so wheel presses arrive, and run the actions.
     pub wheel_enabled: bool,
     pub actions: Actions,
-    /// Play Spectrum's own mute / unmute tones (the headset is silent while in software mode).
-    pub mute_tones: bool,
+    /// What Spectrum plays when the mic boom mutes / unmutes (the headset is silent in software mode).
+    pub mute_cue: MuteCue,
+    /// Speak "Battery low" / "Battery critical" when the battery (not charging) falls to these levels.
+    pub battery_alerts: bool,
+    pub battery_low: u8,
+    pub battery_critical: u8,
+    /// Folder with the user's voice files; None = `%APPDATA%\Spectrum\voice`.
+    pub voice_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuteCue {
+    Off,
+    Tone,
+    Voice,
+}
+
+impl MuteCue {
+    pub const ALL: [MuteCue; 3] = [MuteCue::Off, MuteCue::Tone, MuteCue::Voice];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MuteCue::Off => "off",
+            MuteCue::Tone => "tone",
+            MuteCue::Voice => "voice",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MuteCue::Off => "Nothing",
+            MuteCue::Tone => "Tones",
+            MuteCue::Voice => "Voice: \"Mic off\" / \"Mic on\"",
+        }
+    }
+
+    fn parse(s: &str) -> Option<MuteCue> {
+        let s = s.trim().to_lowercase();
+        MuteCue::ALL.into_iter().find(|c| c.name() == s)
+    }
+}
+
+/// Default battery alert levels, in percent.
+pub const DEFAULT_LOW: u8 = 20;
+pub const DEFAULT_CRITICAL: u8 = 10;
+
+/// Valid alert levels: 1-99 %, critical below low. Returns them, or a message for the user.
+pub fn check_battery_levels(low: u32, critical: u32) -> Result<(u8, u8), String> {
+    if !(1..=99).contains(&low) || !(1..=99).contains(&critical) {
+        return Err("Battery levels must be 1-99 %.".into());
+    }
+    if critical >= low {
+        return Err("The critical level must be below the low level.".into());
+    }
+    Ok((low as u8, critical as u8))
 }
 
 impl Default for Settings {
@@ -27,7 +80,11 @@ impl Default for Settings {
             color: (255, 255, 255),
             wheel_enabled: true,
             actions: Actions::default(),
-            mute_tones: true,
+            mute_cue: MuteCue::Voice,
+            battery_alerts: true,
+            battery_low: DEFAULT_LOW,
+            battery_critical: DEFAULT_CRITICAL,
+            voice_dir: None,
         }
     }
 }
@@ -83,12 +140,29 @@ impl Settings {
                 "short" => parse_action(v).map(|a| s.actions.short = a).is_ok(),
                 "long" => parse_action(v).map(|a| s.actions.long = a).is_ok(),
                 "double" => parse_action(v).map(|a| s.actions.double = a).is_ok(),
-                "mute_tones" => parse_bool(v).map(|b| s.mute_tones = b).is_some(),
+                "mute_cue" => MuteCue::parse(v).map(|c| s.mute_cue = c).is_some(),
+                // v0.3 setting: on = tones, off = nothing.
+                "mute_tones" => {
+                    parse_bool(v).map(|b| s.mute_cue = if b { MuteCue::Tone } else { MuteCue::Off }).is_some()
+                }
+                "battery_alerts" => parse_bool(v).map(|b| s.battery_alerts = b).is_some(),
+                "battery_low" => v.trim().parse().ok().map(|n| s.battery_low = n).is_some(),
+                "battery_critical" => v.trim().parse().ok().map(|n| s.battery_critical = n).is_some(),
+                "voice_dir" => {
+                    let d = v.trim();
+                    s.voice_dir = (!d.is_empty()).then(|| PathBuf::from(d));
+                    true
+                }
                 _ => false,
             };
             if !ok {
                 log(&format!("spectrum.cfg line {}: ignored '{line}'", i + 1));
             }
+        }
+        if let Err(e) = check_battery_levels(s.battery_low as u32, s.battery_critical as u32) {
+            log(&format!("spectrum.cfg: {e} Using {DEFAULT_LOW} % and {DEFAULT_CRITICAL} %."));
+            s.battery_low = DEFAULT_LOW;
+            s.battery_critical = DEFAULT_CRITICAL;
         }
         s
     }
@@ -102,19 +176,29 @@ impl Settings {
              custom_color = {}\n\
              color = #{r:02x}{g:02x}{b:02x}\n\
              # Wheel press actions: wheel = on|off; short/long/double = none | mute-master | play-pause |\n\
-             #   next-track | prev-track | hotkey <keys joined by +> | launch <command line>\n\
+             #   next-track | prev-track | say-battery | hotkey <keys joined by +> | launch <command line>\n\
              wheel = {}\n\
              short = {}\n\
              long = {}\n\
              double = {}\n\
-             # Mute / unmute tones played by Spectrum while it holds software mode: on|off\n\
-             mute_tones = {}\n",
+             # Played when the mic boom mutes / unmutes while Spectrum holds software mode: off|tone|voice\n\
+             mute_cue = {}\n\
+             # Spoken battery alerts (on battery, not charging): battery_alerts = on|off, levels in %\n\
+             battery_alerts = {}\n\
+             battery_low = {}\n\
+             battery_critical = {}\n\
+             # Folder with your own voice files (empty = %APPDATA%\\Spectrum\\voice)\n\
+             voice_dir = {}\n",
             onoff(self.custom_color),
             onoff(self.wheel_enabled),
             self.actions.short.to_config(),
             self.actions.long.to_config(),
             self.actions.double.to_config(),
-            onoff(self.mute_tones),
+            self.mute_cue.name(),
+            onoff(self.battery_alerts),
+            self.battery_low,
+            self.battery_critical,
+            self.voice_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
         );
         std::fs::create_dir_all(dir()).map_err(|e| format!("could not create {}: {e}", dir().display()))?;
         std::fs::write(path(), text).map_err(|e| format!("could not write {}: {e}", path().display()))
@@ -187,5 +271,14 @@ mod tests {
         assert_eq!(a.short, Action::Hotkey(vec![0x83])); // F20
         assert_eq!(a.long, Action::MuteMaster);
         assert_eq!(a.double, Action::None);
+    }
+
+    #[test]
+    fn battery_levels() {
+        assert_eq!(check_battery_levels(20, 10), Ok((20, 10)));
+        assert!(check_battery_levels(10, 10).is_err());
+        assert!(check_battery_levels(0, 0).is_err());
+        assert!(check_battery_levels(100, 5).is_err());
+        assert_eq!(MuteCue::parse(" Voice "), Some(MuteCue::Voice));
     }
 }

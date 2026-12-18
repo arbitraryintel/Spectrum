@@ -13,6 +13,8 @@ pub enum Action {
     PlayPause,
     NextTrack,
     PrevTrack,
+    /// Speak the battery level (run by the tray app / `wheel` command, which know the battery).
+    SayBattery,
     Hotkey(Vec<u16>),
     Launch(String),
 }
@@ -24,6 +26,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("play-pause", "Play / pause"),
     ("next-track", "Next track"),
     ("prev-track", "Previous track"),
+    ("say-battery", "Say battery level"),
     ("hotkey", "Hotkey"),
     ("launch", "Launch program"),
 ];
@@ -37,8 +40,9 @@ impl Action {
             Action::PlayPause => 2,
             Action::NextTrack => 3,
             Action::PrevTrack => 4,
-            Action::Hotkey(_) => 5,
-            Action::Launch(_) => 6,
+            Action::SayBattery => 5,
+            Action::Hotkey(_) => 6,
+            Action::Launch(_) => 7,
         }
     }
 
@@ -139,6 +143,7 @@ pub fn parse_action(text: &str) -> Result<Action, String> {
         "play-pause" => Ok(Action::PlayPause),
         "next-track" => Ok(Action::NextTrack),
         "prev-track" => Ok(Action::PrevTrack),
+        "say-battery" => Ok(Action::SayBattery),
         "hotkey" => parse_keys(rest).map(Action::Hotkey),
         "launch" if !rest.is_empty() => Ok(Action::Launch(rest.to_string())),
         "launch" => Err("launch needs a command line".into()),
@@ -248,6 +253,8 @@ pub fn run_action(a: &Action) -> String {
             send_keys(&[0xB1], false);
             "previous track".into()
         }
+        // Needs the battery reading: the caller (worker / CLI) speaks it before getting here.
+        Action::SayBattery => "say battery level".into(),
         Action::Hotkey(k) => {
             // Discord only reacts to scan-code keystrokes; media keys use plain ones.
             send_keys(k, true);
@@ -356,7 +363,7 @@ mod tests {
 
     #[test]
     fn config_round_trip() {
-        for s in ["none", "mute-master", "play-pause", "hotkey f20", "hotkey ctrl+shift+d", "launch notepad.exe"] {
+        for s in ["none", "mute-master", "play-pause", "say-battery", "hotkey f20", "hotkey ctrl+shift+d", "launch notepad.exe"] {
             assert_eq!(parse_action(s).unwrap().to_config(), s);
         }
     }

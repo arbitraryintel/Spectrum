@@ -1,6 +1,6 @@
-﻿# Spectrum app (tray + settings window)
+# Spectrum app (tray + settings window)
 
-Version 0.3.0 (2026-12-18). Two executables are built from one crate:
+Version 0.4.0 (2026-12-18). Two executables are built from one crate:
 
 | Exe | What it is |
 |---|---|
@@ -38,11 +38,13 @@ The exes land in `target\release\`. Close the tray app before running CLI comman
 | | Brightness 0-100 % (written when the slider is released) | on the headset (property 0x02) |
 | Auto shut-off | Turn off after N minutes idle (checkbox writes on/off, Apply writes the minutes) | on the headset (0x0d, 0x0e) |
 | Microphone | Mic volume (Windows scale, shows dB) | Windows endpoint volume, passed to the headset |
-| | Play a tone when the mic boom mutes or unmutes (default on) | `spectrum.cfg` (`mute_tones`) |
+| | Mute cue: Nothing / Tones / Voice ("Mic off" / "Mic on", default); Test plays it | `spectrum.cfg` (`mute_cue`) |
+| Battery alerts | Speak at N % low and M % critical (default 20 / 10); Apply checks and saves | `spectrum.cfg` (`battery_*`) |
 | Wheel press | Enable, then Short / Long (hold ~0.5 s) / Double press actions; Apply saves | `spectrum.cfg` |
 | | Start Spectrum with Windows | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Spectrum` |
 
-Wheel actions: Nothing, Mute / unmute speakers, Play / pause, Next track, Previous track, Hotkey (keys joined by
+Wheel actions: Nothing, Mute / unmute speakers, Play / pause, Next track, Previous track, Say battery level
+(voice prompt, see below), Hotkey (keys joined by
 `+`, sent as hardware scan codes so Discord sees them; default short press is `f20`), Launch program (command
 line). With "Double press" set to Nothing, a short press fires as soon as the wheel is released (no 300 ms wait
 for a second press).
@@ -52,9 +54,27 @@ Software mode and its side effects (user test 2026-12-18, `spectrum wheel --only
   status light stays on (v0.2 put both in software mode and the dongle light went off). On connect, a dongle
   left in software mode by v0.2 is put back in hardware mode.
 - In software mode the headset plays no mute / unmute sound when the boom is flipped. Spectrum plays its own
-  cue instead (two short generated tones, falling for mute, rising for unmute) on the headset's playback
-  device (`src/tone.rs`, WASAPI shared mode), only while it holds software mode. In hardware mode the headset
-  beeps by itself.
+  cue instead, only while it holds software mode (in hardware mode the headset beeps by itself): either two
+  short generated tones (falling for mute, rising for unmute) or a voice prompt.
+
+Voice prompts and battery alerts (v0.4, `src/cue.rs`):
+- Prompts: "Mic off", "Mic on", "Battery low", "Battery critical". Each comes from the user's own WAV file in
+  `%APPDATA%\Spectrum\voice\` if present (`mic-off`, `mic-on`, `battery-low`, `battery-critical`, as `.wav`
+  (PCM 8/16/24/32-bit or 32-bit float) or `.mp3` (decoded by Windows Media Foundation); any rate, mono or
+  stereo; `.wav` wins if both exist). The user's own MP3s are in use since 2026-12-18. Otherwise from the
+  default Windows text-to-speech voice (SAPI). iCUE's own recordings are not used (clean-room).
+- The voice folder can be moved with `voice_dir = <folder>` in `spectrum.cfg` (no window control; edit the file
+  while the app is closed). The user's is `H:\Dev\Spectrum\voice`.
+- Everything plays on the headset's own playback device (WASAPI shared mode), resampled to its mix rate.
+- Battery alerts: when the headset is on battery and the level falls to the low or critical threshold, the
+  prompt is spoken once. Alerts re-arm when charging starts or the level is 2 % above the threshold again.
+  The battery is read every 30 s and on the headset's battery events. Changing the levels re-checks at once.
+- Wheel action "Say battery level" (`say-battery`; the user's double press): speaks the last battery reading.
+  With the user's files `battery-<N>.wav|mp3` (N = 0-100, any step, e.g. every 10 %) it plays the one closest
+  to the level, then `charging.wav|mp3` if charging and that file exists. Without level files the Windows
+  voice says "Battery 85 percent" (", charging").
+- Test from the command line: `spectrum say mic-off|mic-on|battery-low|battery-critical`, and
+  `spectrum say battery <percent> [charging]`.
 
 ## Files
 
@@ -62,6 +82,7 @@ Software mode and its side effects (user test 2026-12-18, `spectrum wheel --only
 - `spectrum.cfg`: settings (created with defaults on first start; edit only while the app is closed).
 - `spectrum.log`: what the app did (connects, mode changes, presses, errors). Never contains the headset ID.
   Rotated to `spectrum.old.log` at ~1 MB.
+- `voice\`: optional voice files for the prompts (see above), unless `voice_dir` points elsewhere.
 
 `SPECTRUM_CONFIG_DIR` overrides the folder (used for testing).
 
@@ -99,5 +120,8 @@ Software mode and its side effects (user test 2026-12-18, `spectrum wheel --only
 
 ## Not verified yet
 
-- Nothing open. Start with Windows after a real sign-in, and the hand-over to iCUE when it starts while
-  Spectrum is connected, were both verified by the user on 2026-12-18.
+- v0.4 voice prompts and battery alerts in use: "Mic off" / "Mic on" on a boom flip, alerts at the set levels,
+  the user's own WAV files. (`spectrum say mic-off` with the Windows voice ran without errors; whether it was
+  audible was not checked by me.)
+- Start with Windows after a real sign-in, and the hand-over to iCUE when it starts while Spectrum is
+  connected, were both verified by the user on 2026-12-18.

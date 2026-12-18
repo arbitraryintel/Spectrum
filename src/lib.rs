@@ -5,5 +5,5 @@ pub mod audio;
 pub mod config;
 pub mod device;
 pub mod wheel;
-pub mod tone;
+pub mod cue;
 pub mod worker;

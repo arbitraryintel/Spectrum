@@ -178,6 +178,10 @@ pub fn color_frame(r: u8, g: u8, b: u8, toggle: bool) -> [u8; 64] {
     f
 }
 
+/// Battery state (property 0x10): 1 = charging, 2 = on battery.
+pub const BATTERY_CHARGING: u32 = 1;
+pub const BATTERY_DISCHARGING: u32 = 2;
+
 /// Battery reading: level in tenths of a percent, state 1 = charging, 2 = on battery.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Battery {
@@ -190,7 +194,7 @@ impl Battery {
         self.tenths as f32 / 10.0
     }
     pub fn charging(&self) -> bool {
-        self.state == 1
+        self.state == BATTERY_CHARGING
     }
     pub fn state_text(&self) -> String {
         match self.state {

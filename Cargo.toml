@@ -1,6 +1,6 @@
-﻿[package]
+[package]
 name = "spectrum"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 
 [lib]
@@ -35,11 +35,13 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_UI_HiDpi",
     "Win32_Graphics_Gdi",
 ] }
-# COM audio API (mic volume) only.
+# COM: audio (mic volume, cue playback) and speech (voice prompts).
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
+    "Win32_Media_Speech",
+    "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",

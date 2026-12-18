@@ -22,8 +22,10 @@ other assets are used.
 - **Auto shut-off:** on/off and the idle time in minutes.
 - **Mic volume**, through Windows (the headset's own -36 to 0 dB range).
 - **Wheel press actions** for a short press, a long press and a double press: mute speakers, play/pause, next
-  or previous track, a hotkey (sent as hardware scan codes, so apps like Discord see it) or launching a program.
-- **Mute / unmute tones** when the mic boom is flipped (the headset stays silent while Spectrum drives it).
+  or previous track, say the battery level, a hotkey (sent as hardware scan codes, so apps like Discord see it) or launching a program.
+- **Voice prompts:** "Mic off" / "Mic on" when the mic boom is flipped (or two short tones), and spoken
+  "Battery low" / "Battery critical" alerts at levels you choose. Uses the Windows voice, or your own WAV or MP3
+  files in `%APPDATA%\Spectrum\voice\` (`mic-off`, `mic-on`, `battery-low`, `battery-critical`).
 - **Start with Windows**, single instance, and a clean hand-over: when iCUE starts, Spectrum lets go of the
   headset and waits.
 
@@ -73,7 +75,8 @@ spectrum autooff 15              # auto shut-off after 15 minutes (off: disable)
 spectrum color 255 0 0 --secs 10 # show a colour for 10 seconds
 spectrum micvol 80               # mic volume, 0-100 or e.g. -6dB
 spectrum wheel                   # run the wheel press actions from wheel.cfg
-spectrum tone mute               # play the mute cue on the headset
+spectrum tone mute               # play the mute tones on the headset
+spectrum say battery-low         # play a voice prompt on the headset
 spectrum list                    # list the headset's HID interfaces
 ```
 

@@ -3,7 +3,8 @@
 //! (COM, Windows endpoint-volume API).
 
 use crate::audio::{self, Mic};
-use crate::config::{self, Settings, log};
+use crate::config::{self, MuteCue, Settings, log};
+use crate::cue::{self, Voice};
 use crate::wheel::{Action, Actions, KINDS, parse_action};
 use crate::worker::{self, Cmd, Link, Shared, Status};
 use std::cell::{Cell, RefCell};
@@ -45,7 +46,14 @@ const ID_KIND: [u16; 3] = [111, 112, 113];
 const ID_ARG: [u16; 3] = [114, 115, 116];
 const ID_WHEEL_APPLY: u16 = 117;
 const ID_AUTOSTART: u16 = 118;
-const ID_TONES: u16 = 119;
+const ID_MUTE_CUE: u16 = 119;
+const ID_CUE_TEST: u16 = 120;
+const ID_ALERT_CHK: u16 = 121;
+const ID_ALERT_LOW: u16 = 122;
+const ID_ALERT_LOW_SPIN: u16 = 123;
+const ID_ALERT_CRIT: u16 = 124;
+const ID_ALERT_CRIT_SPIN: u16 = 125;
+const ID_ALERT_APPLY: u16 = 126;
 // Tray menu ids.
 const IDM_SETTINGS: usize = 201;
 const IDM_WHEEL: usize = 202;
@@ -87,7 +95,10 @@ struct Ctls {
     auto_apply: HWND,
     mic: HWND,
     mic_val: HWND,
-    tones: HWND,
+    mute_cue: HWND,
+    alert_chk: HWND,
+    low_spin: HWND,
+    crit_spin: HWND,
     wheel_chk: HWND,
     kind: [HWND; 3],
     arg: [HWND; 3],
@@ -292,8 +303,35 @@ impl App {
         self.send(Cmd::SetWheel { enabled: self.settings.wheel_enabled, actions: self.settings.actions.clone() });
     }
 
-    fn send_tones(&self) {
-        self.send(Cmd::SetMuteTones(self.settings.mute_tones));
+    fn send_cues(&self) {
+        let s = &self.settings;
+        self.send(Cmd::SetCues {
+            mute: s.mute_cue,
+            alerts: s.battery_alerts.then_some((s.battery_low, s.battery_critical)),
+        });
+    }
+
+    /// Apply button of the battery alerts row: check the two levels, save, turn alerts on.
+    fn apply_alerts(&mut self) {
+        let pos = |spin: HWND| {
+            let mut err = 0i32;
+            let v = unsafe { SendMessageW(spin, UDM_GETPOS32, 0, &mut err as *mut i32 as isize) } as u32;
+            if err != 0 { 0 } else { v }
+        };
+        match config::check_battery_levels(pos(self.ctl.low_spin), pos(self.ctl.crit_spin)) {
+            Ok((low, critical)) => {
+                self.settings.battery_alerts = true;
+                self.settings.battery_low = low;
+                self.settings.battery_critical = critical;
+                unsafe {
+                    set_check(self.ctl.alert_chk, true);
+                    set_text(self.ctl.last, &format!("Battery alerts at {low} % (low) and {critical} % (critical)."));
+                }
+                self.save();
+                self.send_cues();
+            }
+            Err(e) => unsafe { set_text(self.ctl.last, &e) },
+        }
     }
 
     /// Refresh the tray icon and tooltip, and the window's status widgets, from the worker status.
@@ -498,7 +536,7 @@ unsafe fn ui_font() -> HFONT {
 }
 
 const CLIENT_W: i32 = 460;
-const CLIENT_H: i32 = 588;
+const CLIENT_H: i32 = 654;
 
 unsafe fn build_controls(hwnd: HWND) -> Ctls {
     unsafe {
@@ -546,10 +584,31 @@ unsafe fn build_controls(hwnd: HWND) -> Ctls {
         st("Mic volume", (24, 242, 80, 20));
         let mic = slider((104, 237, 250, 30), ID_MIC);
         let mic_val = st("", (360, 242, 85, 20));
-        let tones = check("Play a tone when the mic boom mutes or unmutes", (24, 272, 412, 22), ID_TONES);
+        st("Mute cue", (24, 276, 76, 20));
+        let mute_cue = child(hwnd, f, w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP, (104, 272, 250, 200), ID_MUTE_CUE);
+        for c in MuteCue::ALL {
+            let l = wide(c.label());
+            SendMessageW(mute_cue, CB_ADDSTRING_, 0, l.as_ptr() as isize);
+        }
+        button("Test", (366, 271, 70, 26), ID_CUE_TEST);
 
-        // Everything below the Microphone group sits 26 DIP lower than in v0.2.
-        const DY: i32 = 26;
+        group("Battery alerts", (12, 310, 436, 58));
+        let alert_chk = check("Speak at", (24, 334, 76, 22), ID_ALERT_CHK);
+        let spin = |x: i32, edit_id: u16, spin_id: u16| {
+            let e = edit((x, 333, 48, 24), edit_id, ES_NUMBER as u32);
+            let s = child(hwnd, f, UPDOWN_CLASSW, "", UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS, (x + 48, 333, 16, 24), spin_id);
+            SendMessageW(s, UDM_SETBUDDY, e as usize, 0);
+            SendMessageW(s, UDM_SETRANGE32, 1, 99);
+            s
+        };
+        let low_spin = spin(104, ID_ALERT_LOW, ID_ALERT_LOW_SPIN);
+        st("% low", (160, 337, 50, 20));
+        let crit_spin = spin(212, ID_ALERT_CRIT, ID_ALERT_CRIT_SPIN);
+        st("% critical", (268, 337, 80, 20));
+        button("Apply", (366, 332, 70, 26), ID_ALERT_APPLY);
+
+        // Everything below the Battery alerts group sits 92 DIP lower than in v0.2.
+        const DY: i32 = 92;
         group("Wheel press", (12, 284 + DY, 436, 212));
         let wheel_chk = check("Run actions on wheel presses (holds the headset in software mode)", (24, 306 + DY, 412, 22), ID_WHEEL_CHK);
         let labels = ["Short press", "Long (hold)", "Double press"];
@@ -589,7 +648,10 @@ unsafe fn build_controls(hwnd: HWND) -> Ctls {
             auto_apply,
             mic,
             mic_val,
-            tones,
+            mute_cue,
+            alert_chk,
+            low_spin,
+            crit_spin,
             wheel_chk,
             kind,
             arg,
@@ -758,12 +820,33 @@ fn on_command(hwnd: HWND, id: u16, code: u32) {
                 a.send_wheel();
             });
         }
-        (ID_TONES, BN_CLICKED_) => {
+        (ID_MUTE_CUE, CBN_SELCHANGE_) => {
             with_app(|a| {
-                a.settings.mute_tones = unsafe { checked(a.ctl.tones) };
-                a.save();
-                a.send_tones();
+                let i = unsafe { SendMessageW(a.ctl.mute_cue, CB_GETCURSEL_, 0, 0) } as usize;
+                if let Some(c) = MuteCue::ALL.get(i) {
+                    a.settings.mute_cue = *c;
+                    a.save();
+                    a.send_cues();
+                }
             });
+        }
+        (ID_CUE_TEST, BN_CLICKED_) => {
+            // Plays the selected mute cue now, whatever the mode (so it can be heard even without a boom flip).
+            with_app(|a| match a.settings.mute_cue {
+                MuteCue::Off => unsafe { set_text(a.ctl.last, "Mute cue is off.") },
+                MuteCue::Tone => cue::play_mute_tone(true),
+                MuteCue::Voice => cue::play_voice(Voice::MicOff),
+            });
+        }
+        (ID_ALERT_CHK, BN_CLICKED_) => {
+            with_app(|a| {
+                a.settings.battery_alerts = unsafe { checked(a.ctl.alert_chk) };
+                a.save();
+                a.send_cues();
+            });
+        }
+        (ID_ALERT_APPLY, BN_CLICKED_) => {
+            with_app(|a| a.apply_alerts());
         }
         (ID_WHEEL_APPLY, BN_CLICKED_) => {
             with_app(|a| a.apply_wheel());
@@ -941,6 +1024,7 @@ pub fn run(force: bool) {
         SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
 
         let settings = Settings::load();
+        cue::set_voice_dir(settings.voice_dir.clone());
         if !config::path().exists() {
             if let Err(e) = settings.save() {
                 log(&e);
@@ -949,7 +1033,10 @@ pub fn run(force: bool) {
         set_swatch(settings.color);
         set_check(ctl.custom, settings.custom_color);
         set_check(ctl.wheel_chk, settings.wheel_enabled);
-        set_check(ctl.tones, settings.mute_tones);
+        SendMessageW(ctl.mute_cue, CB_SETCURSEL_, MuteCue::ALL.iter().position(|c| *c == settings.mute_cue).unwrap_or(0), 0);
+        set_check(ctl.alert_chk, settings.battery_alerts);
+        SendMessageW(ctl.low_spin, UDM_SETPOS32, 0, settings.battery_low as isize);
+        SendMessageW(ctl.crit_spin, UDM_SETPOS32, 0, settings.battery_critical as isize);
         set_check(ctl.autostart, config::autostart_enabled());
         for h in [ctl.bright, ctl.auto_chk, ctl.auto_edit, ctl.auto_spin, ctl.auto_apply] {
             enable(h, false);
@@ -981,7 +1068,7 @@ pub fn run(force: bool) {
         app.fill_wheel();
         app.send_color();
         app.send_wheel();
-        app.send_tones();
+        app.send_cues();
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         // Tray icon (hollow until the headset connects).
