@@ -9,6 +9,12 @@ other assets are used.
 > Not affiliated with or endorsed by Corsair. "Corsair", "iCUE" and "HS80" are trademarks of their owners.
 > Tested with one HS80 RGB Wireless (firmware 5.8.48) on Windows 11. Use at your own risk.
 
+<p>
+  <img src="docs/images/settings.png" alt="Spectrum settings window" width="462">
+  &nbsp;
+  <img src="docs/images/tray-menu.png" alt="Spectrum tray menu" width="225" align="top">
+</p>
+
 ## Features
 
 - **Battery** level and charging state in the tray icon tooltip and menu.
