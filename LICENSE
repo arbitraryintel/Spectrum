@@ -19,10 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Exception: the audio files in the `voice/` folder are not covered by this
-licence. They were generated with elevenlabs.io on the ElevenLabs free plan and
-are subject to the ElevenLabs terms: attribution to elevenlabs.io is required
-and no commercial licence is granted. See voice/README.md.
