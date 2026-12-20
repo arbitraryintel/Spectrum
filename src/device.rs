@@ -20,7 +20,7 @@ pub mod prop {
     pub const AUTO_OFF_ENABLED: u8 = 0x0d; // 0 / 1
     pub const AUTO_OFF_MS: u8 = 0x0e; // u32 milliseconds
     pub const BATTERY_LEVEL: u8 = 0x0f; // tenths of a percent
-    pub const BATTERY_STATE: u8 = 0x10; // 1 = charging, 2 = on battery
+    pub const BATTERY_STATE: u8 = 0x10; // 1 = charging, 2 = on battery, 3 = fully charged
 }
 
 pub const MODE_HARDWARE: u8 = 0x01;
@@ -204,11 +204,13 @@ pub fn color_frame(r: u8, g: u8, b: u8, toggle: bool) -> [u8; 64] {
     f
 }
 
-/// Battery state (property 0x10): 1 = charging, 2 = on battery.
+/// Battery state (property 0x10): 1 = charging, 2 = on battery, 3 = fully charged (on the cable; seen
+/// 2026-12-20 at 100.0 %, and it stays 3 while the level drifts to 99 %).
 pub const BATTERY_CHARGING: u32 = 1;
 pub const BATTERY_DISCHARGING: u32 = 2;
+pub const BATTERY_FULL: u32 = 3;
 
-/// Battery reading: level in tenths of a percent, state 1 = charging, 2 = on battery.
+/// Battery reading: level in tenths of a percent, state 1 = charging, 2 = on battery, 3 = fully charged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Battery {
     pub tenths: u32,
@@ -226,6 +228,7 @@ impl Battery {
         match self.state {
             1 => "charging".into(),
             2 => "on battery".into(),
+            3 => "fully charged".into(),
             other => format!("state {other}"),
         }
     }
@@ -400,5 +403,6 @@ mod tests {
         assert_eq!(b.percent(), 73.5);
         assert!(b.charging());
         assert_eq!(Battery { tenths: 0, state: 9 }.state_text(), "state 9");
+        assert_eq!(Battery { tenths: 990, state: BATTERY_FULL }.state_text(), "fully charged");
     }
 }

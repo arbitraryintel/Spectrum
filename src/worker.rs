@@ -100,16 +100,18 @@ struct Worker {
     hold_retry: Option<Instant>,
 }
 
-/// "Battery fully charged" is due: the level reached 100 % while not on battery, after it was seen below
-/// 100 %. Starting disarmed means a headset already full on the cable when Spectrum starts stays quiet.
+/// "Battery fully charged" is due: the headset reports state 3 (fully charged), or 100 % while charging,
+/// after it was seen charging below 100 %. Only a real charge arms it, so a headset already full on the
+/// cable when Spectrum starts, plugging in a full headset, or the level drifting 99 % <-> 100 % in state 3
+/// stays quiet.
 fn full_charge(armed: &mut bool, b: &Battery) -> bool {
-    if b.tenths < 1000 {
-        *armed = true;
-        false
-    } else if *armed && b.state != device::BATTERY_DISCHARGING {
-        *armed = false;
-        true
+    let full = b.state == device::BATTERY_FULL || (b.state == device::BATTERY_CHARGING && b.tenths >= 1000);
+    if full {
+        std::mem::take(armed)
     } else {
+        if b.state == device::BATTERY_CHARGING {
+            *armed = true;
+        }
         false
     }
 }
@@ -645,20 +647,24 @@ mod tests {
 
     #[test]
     fn full_charge_announced_once_per_charge() {
-        let (on, off) = (device::BATTERY_CHARGING, device::BATTERY_DISCHARGING);
+        let (on, off, full) = (device::BATTERY_CHARGING, device::BATTERY_DISCHARGING, device::BATTERY_FULL);
         let mut armed = false;
-        // Already full on the cable at start: quiet.
-        assert!(!full_charge(&mut armed, &bat(1000, on)));
-        // Unplugged, runs down, plugged in, charges to full: announced once.
-        assert!(!full_charge(&mut armed, &bat(990, off)));
+        // Already full on the cable at start: quiet, also when the level drifts.
+        assert!(!full_charge(&mut armed, &bat(1000, full)));
+        assert!(!full_charge(&mut armed, &bat(990, full)));
+        // Unplugged, runs down, plugged in, charges to full (seen 2026-12-20: 100.0 %, state 3): once.
+        assert!(!full_charge(&mut armed, &bat(950, off)));
+        assert!(!full_charge(&mut armed, &bat(960, on)));
+        assert!(full_charge(&mut armed, &bat(1000, full)));
+        // Level drifts 99 % <-> 100 % while still full on the cable: quiet.
+        assert!(!full_charge(&mut armed, &bat(990, full)));
+        assert!(!full_charge(&mut armed, &bat(1000, full)));
+        // Unplugged at full and plugged back in: no charge happened, quiet.
+        assert!(!full_charge(&mut armed, &bat(1000, off)));
+        assert!(!full_charge(&mut armed, &bat(1000, full)));
+        // 100 % while still in state 1 also counts.
         assert!(!full_charge(&mut armed, &bat(995, on)));
         assert!(full_charge(&mut armed, &bat(1000, on)));
         assert!(!full_charge(&mut armed, &bat(1000, on)));
-        // An unknown state at 100 % (perhaps a "full" state) counts as on the cable.
-        assert!(!full_charge(&mut armed, &bat(999, on)));
-        assert!(full_charge(&mut armed, &bat(1000, 3)));
-        // Reaching 100 % on battery (not possible, but) never announces.
-        assert!(!full_charge(&mut armed, &bat(900, off)));
-        assert!(!full_charge(&mut armed, &bat(1000, off)));
     }
 }

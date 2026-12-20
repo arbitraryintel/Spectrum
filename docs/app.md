@@ -74,11 +74,10 @@ Voice prompts and battery alerts (v0.4, `src/cue.rs`):
 - Battery alerts: when the headset is on battery and the level falls to the low or critical threshold, the
   prompt is spoken once. Alerts re-arm when charging starts or the level is 2 % above the threshold again.
   The battery is read every 30 s and on the headset's battery events. Changing the levels re-checks at once.
-- "Battery fully charged": spoken once when the level reaches 100 % while the cable is in, after it
-  was seen below 100 % (a headset already full on the cable when Spectrum starts stays quiet). Re-armed when
-  the level drops below 100 %. Turned on and off with the battery alerts. The headset has no known "full"
-  state value (property 0x10 has only shown 1 and 2), so the trigger is the level reaching 1000 tenths; any
-  new state value is written to the log.
+- "Battery fully charged": spoken once when the headset reports state 3 (fully charged), or 100 % while
+  still charging, after it was seen charging below 100 %. A headset already full on the cable when Spectrum
+  starts, a full headset plugged back in, or the level drifting between 99 % and 100 % in state 3 stays
+  quiet. Turned on and off with the battery alerts. Unknown battery state values are written to the log.
 - Wheel action "Say battery level" (`say-battery`; the user's double press): speaks the last battery reading.
   With files `battery-<N>.wav|mp3` (N = 0-100, any step, e.g. every 10 %) it plays the one closest to the
   level, taken from the first folder that has any level files (so one announcement never mixes voices), then
@@ -171,5 +170,5 @@ launch action. That is the feature itself, not an escalation.
 - v0.4.1 in daily use (user test, 2026-12-18): "Mic off" / "Mic on" voice prompts on a boom flip, battery
   alerts, and a launch action from a wheel press. The user reported that everything works.
 
-All features are verified except "Battery fully charged": the clip plays (`spectrum say battery-full`), but the
-automatic prompt at 100 % on the cable has not been heard yet.
+All features are verified; nothing is outstanding. "Battery fully charged" was heard at a real full charge on
+2026-12-20 (state 3 at 100.0 %).

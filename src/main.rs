@@ -298,7 +298,7 @@ fn cmd_props(api: &HidApi, args: &[String]) {
     }
 }
 
-/// `spectrum battery [--watch [secs]]`: property 0x0f = tenths of a percent, 0x10 = 1 charging / 2 on battery.
+/// `spectrum battery [--watch [secs]]`: property 0x0f = tenths of a percent, 0x10 = 1 charging / 2 on battery / 3 full.
 fn cmd_battery(api: &HidApi, args: &[String]) {
     let Some(dev) = open_command_channel(api, args) else { return };
     let watch: Option<u64> =
