@@ -1,6 +1,6 @@
 # Spectrum app (tray + settings window)
 
-Version 0.4.1 (2026-12-18). Two executables are built from one crate:
+Version 0.4.2 (2026-12-20). Two executables are built from one crate:
 
 | Exe | What it is |
 |---|---|
@@ -141,10 +141,10 @@ launch action. That is the feature itself, not an escalation.
 
 ## Verified (2026-12-18, iCUE closed, headset on charge)
 
-- v0.4.1 tests: `cargo test` runs 30 unit tests (frames vs. captures, command frame and reply validation, HID
+- Tests (v0.4.2): `cargo test` runs 31 unit tests (frames vs. captures, command frame and reply validation, HID
   event parsing over every short buffer, WAV parser fuzzing with 70,000 damaged inputs in debug and release
   builds, settings round trip and injection, launch command splitting, key names, press detector, bundled voice
-  set complete). `cargo test -- --ignored` adds two live tests: every bundled MP3 decodes to 0.3-10 s of
+  set complete, full-charge trigger). `cargo test -- --ignored` adds two live tests: every bundled MP3 decodes to 0.3-10 s of
   non-silent audio, and the launcher runs programs with parameters but not injected commands. Clippy is clean
   apart from one style note. Live on the headset after hardening: `list`, `battery`, `say`, `micvol`, and the tray
   app connecting and holding software mode.
