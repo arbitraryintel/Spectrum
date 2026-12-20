@@ -30,7 +30,8 @@ a command shell, stricter checks on settings, voice files and headset messages) 
   launching a program, document or URL (quote paths that contain spaces, e.g.
   `"C:\Program Files\App\app.exe" --option`).
 - **Voice prompts:** "Mic off" / "Mic on" when the mic boom is flipped (or two short tones), and spoken
-  "Battery low" / "Battery critical" alerts at levels you choose, and a wheel action that speaks the exact
+  "Battery low" / "Battery critical" alerts at levels you choose, "Battery fully charged" when charging
+  finishes, and a wheel action that speaks the exact
   battery level ("Battery 73 percent, charging"). Spectrum ships a recorded voice set in `voice\`, made with
   elevenlabs.io ([ElevenLabs](https://elevenlabs.io) free plan: non-commercial use only, see
   [voice/README.md](voice/README.md)). To use your own, put WAV or MP3 files with the same names in

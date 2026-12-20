@@ -86,6 +86,10 @@ struct Worker {
     alerts: Option<(u8, u8)>,
     /// Battery alert already given in this discharge: 0 none, 1 low, 2 critical.
     alerted: u8,
+    /// Seen below 100 % since the last "Battery fully charged", so the next 100 % on the cable is announced.
+    full_armed: bool,
+    /// Last battery state logged, to note state values not seen before (e.g. a "full" state).
+    logged_state: Option<u32>,
     detector: PressDetector,
     toggle: bool,
     last_try: Option<Instant>,
@@ -94,6 +98,20 @@ struct Worker {
     last_color: Instant,
     last_conflict_check: Instant,
     hold_retry: Option<Instant>,
+}
+
+/// "Battery fully charged" is due: the level reached 100 % while not on battery, after it was seen below
+/// 100 %. Starting disarmed means a headset already full on the cable when Spectrum starts stays quiet.
+fn full_charge(armed: &mut bool, b: &Battery) -> bool {
+    if b.tenths < 1000 {
+        *armed = true;
+        false
+    } else if *armed && b.state != device::BATTERY_DISCHARGING {
+        *armed = false;
+        true
+    } else {
+        false
+    }
 }
 
 /// Start the worker. `notify` is called (from the worker thread) whenever the status changes.
@@ -120,6 +138,8 @@ pub fn spawn(force: bool, notify: Box<dyn Fn() + Send>) -> (mpsc::Sender<Cmd>, S
                 mute_cue: MuteCue::Voice,
                 alerts: Some((crate::config::DEFAULT_LOW, crate::config::DEFAULT_CRITICAL)),
                 alerted: 0,
+                full_armed: false,
+                logged_state: None,
                 detector: PressDetector::new(LONG_PRESS, DOUBLE_GAP, false),
                 toggle: false,
                 last_try: None,
@@ -446,7 +466,16 @@ impl Worker {
     /// Speak "Battery low" / "Battery critical" once when the level (on battery) falls to a threshold.
     /// Re-armed by charging, or when the level is back 2 % above the threshold.
     fn battery_alert(&mut self, b: &Battery) {
+        if self.logged_state != Some(b.state) {
+            self.logged_state = Some(b.state);
+            log(&format!("battery {:.1} %, {}", b.percent(), b.state_text()));
+        }
+        let full = full_charge(&mut self.full_armed, b);
         let Some((low, critical)) = self.alerts else { return };
+        if full {
+            log(&format!("battery {:.1} %: fully charged", b.percent()));
+            cue::play_voice(Voice::BatteryFull);
+        }
         if b.state != device::BATTERY_DISCHARGING {
             self.alerted = 0;
             return;
@@ -603,5 +632,33 @@ impl Worker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bat(tenths: u32, state: u32) -> Battery {
+        Battery { tenths, state }
+    }
+
+    #[test]
+    fn full_charge_announced_once_per_charge() {
+        let (on, off) = (device::BATTERY_CHARGING, device::BATTERY_DISCHARGING);
+        let mut armed = false;
+        // Already full on the cable at start: quiet.
+        assert!(!full_charge(&mut armed, &bat(1000, on)));
+        // Unplugged, runs down, plugged in, charges to full: announced once.
+        assert!(!full_charge(&mut armed, &bat(990, off)));
+        assert!(!full_charge(&mut armed, &bat(995, on)));
+        assert!(full_charge(&mut armed, &bat(1000, on)));
+        assert!(!full_charge(&mut armed, &bat(1000, on)));
+        // An unknown state at 100 % (perhaps a "full" state) counts as on the cable.
+        assert!(!full_charge(&mut armed, &bat(999, on)));
+        assert!(full_charge(&mut armed, &bat(1000, 3)));
+        // Reaching 100 % on battery (not possible, but) never announces.
+        assert!(!full_charge(&mut armed, &bat(900, off)));
+        assert!(!full_charge(&mut armed, &bat(1000, off)));
     }
 }

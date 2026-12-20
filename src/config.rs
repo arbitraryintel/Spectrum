@@ -18,7 +18,8 @@ pub struct Settings {
     pub actions: Actions,
     /// What Spectrum plays when the mic boom mutes / unmutes (the headset is silent in software mode).
     pub mute_cue: MuteCue,
-    /// Speak "Battery low" / "Battery critical" when the battery (not charging) falls to these levels.
+    /// Speak "Battery low" / "Battery critical" when the battery (not charging) falls to these levels, and
+    /// "Battery fully charged" when charging reaches 100 %.
     pub battery_alerts: bool,
     pub battery_low: u8,
     pub battery_critical: u8,

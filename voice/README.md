@@ -1,10 +1,11 @@
 # Spectrum voice prompts, made with elevenlabs.io
 
-These 106 MP3 files are the voice prompts that ship with Spectrum. They were generated with
+These 107 MP3 files are the voice prompts that ship with Spectrum. They were generated with
 [ElevenLabs](https://elevenlabs.io) (elevenlabs.io) on its free plan by the project owner.
 
 - `mic-off`, `mic-on`: played when the mic boom is flipped.
 - `battery-low`, `battery-critical`: battery alerts.
+- `battery-full`: spoken when charging reaches 100 %.
 - `battery-0` to `battery-100`, `charging`: the "say battery level" wheel action ("Battery 73 percent", "charging").
 
 **Terms:** free-plan ElevenLabs output, attributed to elevenlabs.io as the ElevenLabs terms require. ElevenLabs
