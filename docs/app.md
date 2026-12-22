@@ -11,6 +11,12 @@ It is a Windows-subsystem exe, so `cmd.exe` does not wait for the commands: use 
 there (PowerShell: `.\spectrum.exe battery | Out-Host`, or redirect the output). The voice set is compiled in, and
 `.cargo\config.toml` links the C runtime statically, so the exe needs nothing but Windows itself.
 
+**Installer and updates:** `tools\package.ps1` appends the exe to a copy of `spectrum-setup.exe`
+(`src\bin\spectrum-setup.rs`) to make `dist\Spectrum-Setup-<version>.exe`; running it installs per user to
+`%LOCALAPPDATA%\Programs\Spectrum` (shortcut, `Uninstall.exe`, HKCU uninstall entry; `/S` = silent; running it again
+updates). The update check (`src\update.rs`, settings `update_check` / `update_last`) makes one HTTPS request to the
+GitHub releases API when turned on, only ever opens a link under the project's releases page, and installs nothing.
+
 **Portable mode:** an empty file named `portable` (or an existing `spectrum.cfg`) next to the exe makes Spectrum keep
 its settings, log and `voice\` folder beside the exe instead of in `%APPDATA%\Spectrum`.
 

@@ -557,7 +557,8 @@ impl Worker {
         } else {
             run_action(a)
         };
-        self.note(format!("{} press: {did}", p.name()));
+        // Log only: the settings window does not show wheel presses.
+        log(&format!("{} press: {did}", p.name()));
     }
 
     /// Run a SET that needs software mode: enter it for the write if we are not holding it, then leave again.

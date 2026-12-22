@@ -6,6 +6,7 @@ pub mod config;
 pub mod device;
 pub mod wheel;
 pub mod cue;
+pub mod update;
 pub mod worker;
 
 /// Process-wide hardening, called first thing by both executables: DLLs loaded later (audio, speech, Media

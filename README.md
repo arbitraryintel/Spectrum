@@ -71,6 +71,13 @@ The exe is a Windows-subsystem program (so the tray app never opens a console). 
 to that terminal, but `cmd.exe` does not wait for it: use `start /wait spectrum.exe battery` there, or
 `.\spectrum.exe battery | Out-Host` in PowerShell.
 
+**Installer:** `powershell -File tools\package.ps1` builds `dist\Spectrum-Setup-<version>.exe`: a per-user installer
+(no administrator rights) that puts Spectrum in `%LOCALAPPDATA%\Programs\Spectrum`, adds a Start Menu shortcut and
+an "Apps & features" entry, and can update or remove it later. `/S` runs it silently. Your settings are never deleted.
+
+**Update check:** off by default. "Check for updates daily" (or "now") in the settings window asks GitHub for the
+newest release and opens its page in your browser; nothing is downloaded or installed automatically.
+
 **Portable mode:** create an empty file named `portable` next to the exe and Spectrum keeps its settings, log
 and your own `voice\` folder there instead of in `%APPDATA%\Spectrum`.
 

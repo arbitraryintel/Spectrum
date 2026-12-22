@@ -5,6 +5,7 @@
 use crate::audio::{self, Mic};
 use crate::config::{self, MuteCue, Settings, log};
 use crate::cue::{self, Voice};
+use crate::update::{self, Outcome};
 use crate::wheel::{Action, Actions, KINDS, parse_action};
 use crate::worker::{self, Cmd, Link, Shared, Status};
 use std::cell::{Cell, RefCell};
@@ -29,6 +30,7 @@ const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_STATUS: u32 = WM_APP + 2;
 const WM_APP_SHOW: u32 = WM_APP + 3;
 const WM_APP_QUIT: u32 = WM_APP + 4;
+const WM_APP_UPDATE: u32 = WM_APP + 5;
 const TIMER_REFRESH: usize = 1;
 
 // Control ids.
@@ -54,11 +56,17 @@ const ID_ALERT_LOW_SPIN: u16 = 123;
 const ID_ALERT_CRIT: u16 = 124;
 const ID_ALERT_CRIT_SPIN: u16 = 125;
 const ID_ALERT_APPLY: u16 = 126;
+const ID_UPDATE_CHK: u16 = 127;
+const ID_UPDATE_NOW: u16 = 128;
 // Tray menu ids.
 const IDM_SETTINGS: usize = 201;
 const IDM_WHEEL: usize = 202;
 const IDM_COLOR: usize = 203;
 const IDM_QUIT: usize = 204;
+const IDM_UPDATE: usize = 205;
+const IDM_GET: usize = 206;
+const TIMER_UPDATE: usize = 2;
+const NIN_BALLOONUSERCLICK_: u32 = WM_USER + 5;
 
 // Messages and styles not worth hunting for in windows-sys (values from the Windows SDK headers).
 const TBM_GETPOS: u32 = WM_USER;
@@ -104,6 +112,7 @@ struct Ctls {
     arg: [HWND; 3],
     wheel_msg: HWND,
     autostart: HWND,
+    update_chk: HWND,
     last: HWND,
 }
 
@@ -121,6 +130,8 @@ struct App {
     mic: Option<Mic>,
     mic_touched: Option<Instant>,
     custom_colors: [COLORREF; 16],
+    /// A newer release found by a check (shown in the tray menu).
+    update: Option<update::Release>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -536,7 +547,7 @@ unsafe fn ui_font() -> HFONT {
 }
 
 const CLIENT_W: i32 = 460;
-const CLIENT_H: i32 = 654;
+const CLIENT_H: i32 = 684;
 
 unsafe fn build_controls(hwnd: HWND) -> Ctls {
     unsafe {
@@ -629,7 +640,9 @@ unsafe fn build_controls(hwnd: HWND) -> Ctls {
         let wheel_msg = st("", (184, 469 + DY, 256, 20));
 
         let autostart = check("Start Spectrum with Windows", (12, 506 + DY, 250, 22), ID_AUTOSTART);
-        let last = st("", (12, 534 + DY, 436, 20));
+        let update_chk = check("Check for updates daily", (12, 534 + DY, 190, 22), ID_UPDATE_CHK);
+        let _ = button("Check for updates now", (292, 532 + DY, 156, 26), ID_UPDATE_NOW);
+        let last = st("", (12, 564 + DY, 436, 20));
 
         for s in [bright, mic] {
             SendMessageW(s, TBM_SETRANGE, 1, (100 << 16) as isize);
@@ -657,6 +670,7 @@ unsafe fn build_controls(hwnd: HWND) -> Ctls {
             arg,
             wheel_msg,
             autostart,
+            update_chk,
             last,
         }
     }
@@ -720,10 +734,110 @@ fn choose_color(hwnd: HWND) {
     });
 }
 
+// ---- update check (see update.rs) ----
+
+/// A check is running (one at a time).
+static CHECKING: AtomicBool = AtomicBool::new(false);
+/// The finished check, waiting for the UI thread: (asked for by the user, result).
+static CHECK_RESULT: std::sync::Mutex<Option<(bool, Outcome)>> = std::sync::Mutex::new(None);
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Ask GitHub on a background thread; the answer comes back as WM_APP_UPDATE.
+fn start_update_check(hwnd: HWND, manual: bool) {
+    if CHECKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if manual {
+        with_app(|a| unsafe { set_text(a.ctl.last, "Checking for updates…") });
+    }
+    let h = hwnd as isize;
+    std::thread::spawn(move || {
+        let outcome = update::check(env!("CARGO_PKG_VERSION"));
+        if let Ok(mut r) = CHECK_RESULT.lock() {
+            *r = Some((manual, outcome));
+        }
+        unsafe { PostMessageW(h as HWND, WM_APP_UPDATE, 0, 0) };
+    });
+}
+
+fn open_url(hwnd: HWND, url: &str) {
+    let u = wide(url);
+    unsafe { ShellExecuteW(hwnd, w!("open"), u.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+}
+
+fn message_box(hwnd: HWND, text: &str, flags: u32) -> i32 {
+    let (t, c) = (wide(text), wide("Spectrum – updates"));
+    unsafe { MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), flags) }
+}
+
+/// Show a "new version" balloon from the tray icon.
+fn tray_balloon(hwnd: HWND, title: &str, text: &str) {
+    let mut d = tray_data(hwnd);
+    d.uFlags = NIF_INFO;
+    d.dwInfoFlags = NIIF_INFO;
+    for (dst, src) in [(&mut d.szInfoTitle[..], title), (&mut d.szInfo[..], text)] {
+        let v: Vec<u16> = src.encode_utf16().take(dst.len() - 1).collect();
+        dst[..v.len()].copy_from_slice(&v);
+    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+}
+
+/// The UI thread's side of a finished check.
+fn update_finished(hwnd: HWND) {
+    CHECKING.store(false, Ordering::SeqCst);
+    let Some((manual, outcome)) = CHECK_RESULT.lock().ok().and_then(|mut r| r.take()) else { return };
+    let current = env!("CARGO_PKG_VERSION");
+    let note = match &outcome {
+        Outcome::Newer(r) => format!("Update available: {}", r.tag),
+        Outcome::Current(_) => format!("Spectrum {current} is up to date"),
+        Outcome::Failed(e) => format!("Update check failed: {e}"),
+    };
+    log(&note);
+    with_app(|a| {
+        if let Outcome::Newer(r) = &outcome {
+            a.update = Some(r.clone());
+        }
+        if !manual {
+            a.settings.update_last = now_secs();
+            a.save();
+        }
+        unsafe { set_text(a.ctl.last, &note) };
+    });
+    match outcome {
+        Outcome::Newer(r) if manual => {
+            let text = format!("Spectrum {} is available (you have {current}).\n\nOpen the download page?", r.tag);
+            if message_box(hwnd, &text, MB_YESNO | MB_ICONINFORMATION) == IDYES {
+                open_url(hwnd, &r.url);
+            }
+        }
+        Outcome::Newer(r) => {
+            tray_balloon(hwnd, "Spectrum update available", &format!("Version {} is out (you have {current}). Click to open the download page.", r.tag));
+        }
+        Outcome::Current(_) if manual => {
+            message_box(hwnd, &format!("You have the latest version (Spectrum {current})."), MB_OK | MB_ICONINFORMATION);
+        }
+        Outcome::Failed(e) if manual => {
+            message_box(hwnd, &format!("Could not check for updates.\n\n{e}"), MB_OK | MB_ICONWARNING);
+        }
+        _ => {}
+    }
+}
+
+/// Hourly timer: run the automatic check when it is turned on and a day has passed.
+fn update_tick(hwnd: HWND) {
+    let due = with_app(|a| a.settings.update_check && now_secs().saturating_sub(a.settings.update_last) >= 24 * 3600).unwrap_or(false);
+    if due {
+        start_update_check(hwnd, false);
+    }
+}
+
 fn tray_menu(hwnd: HWND) {
-    let Some((s, wheel_on, color_on)) =
-        with_app(|a| (a.status.lock().map(|s| s.clone()).unwrap_or_default(), a.settings.wheel_enabled, a.settings.custom_color))
-    else {
+    let Some((s, wheel_on, color_on, newer)) = with_app(|a| {
+        (a.status.lock().map(|s| s.clone()).unwrap_or_default(), a.settings.wheel_enabled, a.settings.custom_color, a.update.clone())
+    }) else {
         return;
     };
     unsafe {
@@ -745,6 +859,10 @@ fn tray_menu(hwnd: HWND) {
         add(MF_STRING | if wheel_on { MF_CHECKED } else { 0 }, IDM_WHEEL, "Wheel press actions");
         add(MF_STRING | if color_on { MF_CHECKED } else { 0 }, IDM_COLOR, "Custom logo colour");
         add(MF_SEPARATOR, 0, "");
+        if let Some(r) = &newer {
+            add(MF_STRING, IDM_GET, &format!("Update available: {} – download", r.tag));
+        }
+        add(MF_STRING, IDM_UPDATE, "Check for updates…");
         add(MF_STRING, IDM_QUIT, "Quit Spectrum");
         SetMenuDefaultItem(m, IDM_SETTINGS as u32, 0);
         let mut pt = POINT { x: 0, y: 0 };
@@ -771,6 +889,12 @@ fn tray_menu(hwnd: HWND) {
                     a.send_color();
                     a.refresh_status();
                 });
+            }
+            IDM_UPDATE => start_update_check(hwnd, true),
+            IDM_GET => {
+                if let Some(r) = with_app(|a| a.update.clone()).flatten() {
+                    open_url(hwnd, &r.url);
+                }
             }
             IDM_QUIT => quit(hwnd),
             _ => {}
@@ -854,6 +978,14 @@ fn on_command(hwnd: HWND, id: u16, code: u32) {
         (k, CBN_SELCHANGE_) if ID_KIND.contains(&k) => {
             with_app(|a| a.update_arg_enabled());
         }
+        (ID_UPDATE_CHK, BN_CLICKED_) => {
+            with_app(|a| {
+                a.settings.update_check = unsafe { checked(a.ctl.update_chk) };
+                a.save();
+            });
+            update_tick(hwnd);
+        }
+        (ID_UPDATE_NOW, BN_CLICKED_) => start_update_check(hwnd, true),
         (ID_AUTOSTART, BN_CLICKED_) => {
             with_app(|a| {
                 let on = unsafe { checked(a.ctl.autostart) };
@@ -874,6 +1006,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             WM_APP_TRAY => {
                 match (lp & 0xffff) as u32 {
+                    NIN_BALLOONUSERCLICK_ => {
+                        if let Some(r) = with_app(|a| a.update.clone()).flatten() {
+                            open_url(hwnd, &r.url);
+                        }
+                    }
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_window(hwnd),
                     WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
                     _ => {}
@@ -891,6 +1028,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_APP_QUIT => {
                 quit(hwnd);
+                0
+            }
+            WM_APP_UPDATE => {
+                update_finished(hwnd);
+                0
+            }
+            WM_TIMER if wp == TIMER_UPDATE => {
+                // First tick comes 45 s after start; after that, hourly.
+                SetTimer(hwnd, TIMER_UPDATE, 3_600_000, None);
+                update_tick(hwnd);
                 0
             }
             WM_TIMER if wp == TIMER_REFRESH => {
@@ -1038,6 +1185,7 @@ pub fn run(force: bool) {
         SendMessageW(ctl.low_spin, UDM_SETPOS32, 0, settings.battery_low as isize);
         SendMessageW(ctl.crit_spin, UDM_SETPOS32, 0, settings.battery_critical as isize);
         set_check(ctl.autostart, config::autostart_enabled());
+        set_check(ctl.update_chk, settings.update_check);
         for h in [ctl.bright, ctl.auto_chk, ctl.auto_edit, ctl.auto_spin, ctl.auto_apply] {
             enable(h, false);
         }
@@ -1064,6 +1212,7 @@ pub fn run(force: bool) {
             mic: None,
             mic_touched: None,
             custom_colors: [0x00ffffff; 16],
+            update: None,
         };
         app.fill_wheel();
         app.send_color();
@@ -1079,6 +1228,7 @@ pub fn run(force: bool) {
             tray_set(hwnd, icon, &a.tip, true);
             a.refresh_status();
         });
+        SetTimer(hwnd, TIMER_UPDATE, 45_000, None);
         if std::env::args().any(|a| a == "--show") {
             show_window(hwnd);
         }

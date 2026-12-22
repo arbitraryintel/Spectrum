@@ -9,3 +9,4 @@
 /_verify/
 /setup-output*.txt
 /.claude/settings.local.json
+/dist/

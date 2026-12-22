@@ -9,10 +9,14 @@ fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
 
     let manifest = root.join("spectrum-tray.manifest");
+    let setup = root.join("spectrum-setup.manifest");
     println!("cargo:rerun-if-changed={}", manifest.display());
+    println!("cargo:rerun-if-changed={}", setup.display());
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bin=spectrum=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bin=spectrum=/MANIFESTINPUT:{}", manifest.display());
+        println!("cargo:rustc-link-arg-bin=spectrum-setup=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=spectrum-setup=/MANIFESTINPUT:{}", setup.display());
     }
 
     let voice = root.join("voice");

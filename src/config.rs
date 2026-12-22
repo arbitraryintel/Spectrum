@@ -25,6 +25,10 @@ pub struct Settings {
     pub battery_critical: u8,
     /// Folder with the user's voice files; None = `%APPDATA%\Spectrum\voice`.
     pub voice_dir: Option<PathBuf>,
+    /// Ask GitHub once a day whether a newer release exists (off by default: the only network use).
+    pub update_check: bool,
+    /// When the last automatic check ran (seconds since 1970); 0 = never.
+    pub update_last: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +90,8 @@ impl Default for Settings {
             battery_low: DEFAULT_LOW,
             battery_critical: DEFAULT_CRITICAL,
             voice_dir: None,
+            update_check: false,
+            update_last: 0,
         }
     }
 }
@@ -166,6 +172,8 @@ impl Settings {
                 "battery_alerts" => parse_bool(v).map(|b| s.battery_alerts = b).is_some(),
                 "battery_low" => v.trim().parse().ok().map(|n| s.battery_low = n).is_some(),
                 "battery_critical" => v.trim().parse().ok().map(|n| s.battery_critical = n).is_some(),
+                "update_check" => parse_bool(v).map(|b| s.update_check = b).is_some(),
+                "update_last" => v.trim().parse().ok().map(|n| s.update_last = n).is_some(),
                 "voice_dir" => {
                     let d = v.trim();
                     if d.chars().any(char::is_control) {
@@ -218,7 +226,10 @@ impl Settings {
              battery_low = {}\n\
              battery_critical = {}\n\
              # Folder with your own voice files (empty = %APPDATA%\\Spectrum\\voice)\n\
-             voice_dir = {}\n",
+             voice_dir = {}\n\
+             # Update check: update_check = on asks GitHub once a day for the newest release (nothing else is sent)\n\
+             update_check = {}\n\
+             update_last = {}\n",
             onoff(self.custom_color),
             onoff(self.wheel_enabled),
             self.actions.short.to_config(),
@@ -229,6 +240,8 @@ impl Settings {
             self.battery_low,
             self.battery_critical,
             self.voice_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
+            onoff(self.update_check),
+            self.update_last,
         );
         let free_text = [
             self.actions.short.to_config(),
@@ -348,6 +361,8 @@ mod tests {
             battery_low: 35,
             battery_critical: 5,
             voice_dir: Some(PathBuf::from(r"D:\My Voices")),
+            update_check: true,
+            update_last: 1_766_000_000,
         }
     }
 
