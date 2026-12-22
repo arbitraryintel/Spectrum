@@ -59,15 +59,20 @@ From PowerShell (in Git Bash, `link` can resolve to the wrong program):
 cargo build --release
 ```
 
-This produces two programs in `target\release\`:
+This produces one portable program, `target\release\spectrum.exe` (about 6 MB, no installer, no extra
+runtime). The recorded voice set is built into it, so copy that single file anywhere and run it.
 
-| Program | What it is |
+| Run | What it does |
 |---|---|
-| `spectrum-tray.exe` | The app: tray icon, menu and settings window. |
-| `spectrum.exe` | A command-line tool for diagnostics and scripting. |
+| `spectrum.exe` | The app: tray icon, menu and settings window. |
+| `spectrum.exe battery`, `list`, ... | The command-line tool for diagnostics and scripting. |
 
-Run from `target\release`, Spectrum finds the bundled voice set in the repository's `voice\` folder. If you copy
-the programs somewhere else, copy `voice\` next to them.
+The exe is a Windows-subsystem program (so the tray app never opens a console). From a terminal it still prints
+to that terminal, but `cmd.exe` does not wait for it: use `start /wait spectrum.exe battery` there, or
+`.\spectrum.exe battery | Out-Host` in PowerShell.
+
+**Portable mode:** create an empty file named `portable` next to the exe and Spectrum keeps its settings, log
+and your own `voice\` folder there instead of in `%APPDATA%\Spectrum`.
 
 ### Tests
 
@@ -85,12 +90,12 @@ cargo test -- --ignored
 
 ## Use
 
-Start `spectrum-tray.exe`. The tray icon is a hollow grey ring until the headset connects, then a disc in the
+Start `spectrum.exe`. The tray icon is a hollow grey ring until the headset connects, then a disc in the
 logo colour.
 
 - **Left-click** opens the settings window; **right-click** opens the menu.
 - **Quit** from the menu puts the headset back in its normal (hardware) mode.
-- `spectrum-tray.exe --show` opens the window at start; `--quit` closes a running instance.
+- `spectrum.exe --show` opens the window at start; `--quit` closes a running instance.
 
 Settings are kept in `%APPDATA%\Spectrum\spectrum.cfg`, with a log in `spectrum.log` next to it. Brightness
 and auto shut-off are stored on the headset itself, and mic volume by Windows.

@@ -1,5 +1,11 @@
-//! Spectrum command-line tool: protocol diagnostics for the Corsair HS80 RGB Wireless headset and its dongle.
-//! The tray app is `spectrum-tray.exe`; close it before using the commands that write.
+//! Spectrum: the tray app and the command-line tool in one exe, for the Corsair HS80 RGB Wireless headset.
+//!
+//!   spectrum [--force] [--show] [--quit]   no command: the tray app (see docs/app.md). With a command: the
+//!                             protocol diagnostics below, printed to the console that started it. It is a
+//!                             Windows-subsystem exe, so cmd.exe does not wait for it: use `start /wait` there
+//!                             (PowerShell: `.\spectrum.exe battery | Out-Host`).
+//!
+//! Close the tray app before using the commands that write.
 //!
 //!   spectrum list             enumerate HS80 / dongle HID interfaces (no device opened)
 //!   spectrum describe         open each interface and dump its HID report descriptor
@@ -18,6 +24,8 @@
 //!   spectrum sendkeys <keys> [--scan] [--delay N]   send one key combination
 //!
 //! Commands that open the command channel refuse while iCUE or the Corsair audio service runs (unless --force).
+
+#![windows_subsystem = "windows"]
 
 use hidapi::HidApi;
 use spectrum::device::{self, DONGLE, HEADSET, HS80_DONGLE_PID, hex, label, prop, tag, targets, transact};
@@ -541,8 +549,45 @@ fn cmd_wheel(api: &HidApi, args: &[String]) {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
     spectrum::harden_process();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // No command (or only the tray's own flags): the tray app.
+    if args.iter().all(|a| matches!(a.as_str(), "--force" | "--show" | "--quit")) {
+        spectrum::app::run(args.iter().any(|a| a == "--force"));
+        return;
+    }
+    attach_console();
+    if let Err(e) = cli() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// The exe has no console of its own (so the tray app never shows one): borrow the one it was started from,
+/// unless stdout / stderr are already redirected to a pipe or file.
+fn attach_console() {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let h = GetStdHandle(which);
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+                    SetStdHandle(which, f.into_raw_handle());
+                }
+            }
+        }
+    }
+}
+
+fn cli() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let first = args.next();
     let rest: Vec<String> = args.collect();
@@ -606,7 +651,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match rest.first().and_then(|s| Voice::from_name(s)) {
             Some(v) => {
                 spectrum::audio::com_init();
-                let source = v.file().map_or("the Windows voice".into(), |f| f.display().to_string());
+                let source = v.file().map_or("the Windows voice".into(), |f| f.to_string());
                 match cue::voice_samples(v) {
                     Ok((s, rate)) => {
                         cue::play_voice(v);

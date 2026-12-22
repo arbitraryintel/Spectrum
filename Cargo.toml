@@ -7,15 +7,11 @@ license = "MIT"
 [lib]
 path = "src/lib.rs"
 
-# Console tool: protocol diagnostics (`spectrum list`, `battery`, `wheel`, ...).
+# The tray app with its settings window (no command) and the diagnostics tool (`spectrum list`, `battery`, ...)
+# in one Windows-subsystem exe.
 [[bin]]
 name = "spectrum"
 path = "src/main.rs"
-
-# Tray app with the settings window (GUI subsystem, no console window).
-[[bin]]
-name = "spectrum-tray"
-path = "src/bin/spectrum-tray.rs"
 
 [dependencies]
 hidapi = "2.6.7"
@@ -49,3 +45,9 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_Devices_FunctionDiscovery",
 ] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

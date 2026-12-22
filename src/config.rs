@@ -90,13 +90,23 @@ impl Default for Settings {
     }
 }
 
-/// `%APPDATA%\Spectrum`, or `SPECTRUM_CONFIG_DIR` if set (for testing).
+/// `SPECTRUM_CONFIG_DIR` if set (for testing), else the exe's own folder in portable mode (a file named
+/// `portable` or `spectrum.cfg` next to the exe), else `%APPDATA%\Spectrum`.
 pub fn dir() -> PathBuf {
     if let Some(d) = std::env::var_os("SPECTRUM_CONFIG_DIR") {
         return PathBuf::from(d);
     }
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| portable_dir(e.parent()?)) {
+        return d;
+    }
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     base.join("Spectrum")
+}
+
+/// `exe_dir` itself when it holds a `portable` or `spectrum.cfg` file: settings, log and voice folder then live
+/// beside the exe, so the whole app can be carried on a USB stick.
+fn portable_dir(exe_dir: &std::path::Path) -> Option<PathBuf> {
+    ["portable", "spectrum.cfg"].iter().any(|n| exe_dir.join(n).is_file()).then(|| exe_dir.to_path_buf())
 }
 
 pub fn path() -> PathBuf {
@@ -295,6 +305,19 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::wheel::Action;
+
+    #[test]
+    fn portable_mode_needs_a_marker_file() {
+        let d = std::env::temp_dir().join(format!("spectrum-portable-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(portable_dir(&d), None);
+        std::fs::write(d.join("portable"), b"").unwrap();
+        assert_eq!(portable_dir(&d), Some(d.clone()));
+        std::fs::remove_file(d.join("portable")).unwrap();
+        std::fs::write(d.join("spectrum.cfg"), b"").unwrap();
+        assert_eq!(portable_dir(&d), Some(d.clone()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn color_parse() {
