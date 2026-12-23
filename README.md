@@ -6,8 +6,10 @@ Spectrum runs in the background, shows the battery in the tray, and gives the he
 window. It was written clean-room from USB captures of the author's own headset: no Corsair code, sounds or
 other assets are used.
 
-**Version 0.5.1.** Fixes the mic voice prompts being silent or playing over each other, and reads a fresh battery level before speaking it. Since 0.5.0 Spectrum is a single portable `spectrum.exe` (tray app and command-line tool in one, voice
-set built in), with a per-user installer and an optional update check. Version 0.4.2 added a "Battery fully
+**Version 0.6.0.** Adds basic support for other headsets (volume, mic volume, mute announcements) through
+**Change headset…**. Version 0.5.1 fixed the mic voice prompts being silent or playing over each other. Since
+0.5.0 Spectrum is a single portable `spectrum.exe` (tray app and command-line tool in one, voice set built in),
+with a per-user installer and an optional update check. Version 0.4.2 added a "Battery fully
 charged" voice prompt; 0.4.1 added security hardening and a test suite. See [Security](#security).
 
 > Not affiliated with or endorsed by Corsair. "Corsair", "iCUE" and "HS80" are trademarks of their owners.

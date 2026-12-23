@@ -1,6 +1,6 @@
 # Spectrum app (tray + settings window)
 
-Version 0.5.1 (2026-12-23). One portable executable, `spectrum.exe`, does both jobs:
+Version 0.6.0 (2026-12-23). One portable executable, `spectrum.exe`, does both jobs:
 
 | Run | What it is |
 |---|---|
