@@ -1,6 +1,7 @@
 // Build script:
 // - embeds the application manifest in the exe (common controls v6 for modern-looking controls, system DPI
 //   awareness; MSVC linker only),
+// - links the app icon (assets\logo\spectrum.ico) into both exes as icon resource 1 (MSVC linker only),
 // - turns every voice file in `voice\` into a byte array compiled into the exe, so Spectrum is one portable file.
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -17,6 +18,13 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=spectrum=/MANIFESTINPUT:{}", manifest.display());
         println!("cargo:rustc-link-arg-bin=spectrum-setup=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bin=spectrum-setup=/MANIFESTINPUT:{}", setup.display());
+
+        let ico = root.join("assets").join("logo").join("spectrum.ico");
+        println!("cargo:rerun-if-changed={}", ico.display());
+        let res = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("icon.res");
+        std::fs::write(&res, icon_res(&std::fs::read(&ico).expect("assets/logo/spectrum.ico"))).unwrap();
+        println!("cargo:rustc-link-arg-bin=spectrum={}", res.display());
+        println!("cargo:rustc-link-arg-bin=spectrum-setup={}", res.display());
     }
 
     let voice = root.join("voice");
@@ -40,4 +48,41 @@ fn main() {
     }
     src.push_str("];\n");
     std::fs::write(PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("voice_embed.rs"), src).unwrap();
+}
+
+/// A compiled resource file (.res) holding the images of an .ico as icon group 1, which link.exe takes as is.
+/// Written here so the build needs neither rc.exe nor another crate.
+fn icon_res(ico: &[u8]) -> Vec<u8> {
+    const RT_ICON: u16 = 3;
+    const RT_GROUP_ICON: u16 = 14;
+    fn entry(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(32u32.to_le_bytes()); // header size
+        for v in [0xffff, kind, 0xffff, id] {
+            out.extend(u16::to_le_bytes(v));
+        }
+        out.extend([0; 4]); // data version
+        out.extend(0x1030u16.to_le_bytes()); // memory flags
+        out.extend(0x0409u16.to_le_bytes()); // language: en-US
+        out.extend([0; 8]); // version, characteristics
+        out.extend(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+
+    // A .res starts with an empty entry.
+    let mut out = vec![0, 0, 0, 0, 32, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0];
+    out.resize(32, 0);
+    let count = u16::from_le_bytes([ico[4], ico[5]]);
+    let mut group = ico[..6].to_vec();
+    for i in 0..count {
+        // ICONDIRENTRY: 8 bytes of description, u32 size, u32 offset.
+        let e = &ico[6 + 16 * i as usize..][..16];
+        let size = u32::from_le_bytes(e[8..12].try_into().unwrap()) as usize;
+        let offset = u32::from_le_bytes(e[12..16].try_into().unwrap()) as usize;
+        entry(&mut out, RT_ICON, i + 1, &ico[offset..offset + size]);
+        group.extend(&e[..12]);
+        group.extend((i + 1).to_le_bytes());
+    }
+    entry(&mut out, RT_GROUP_ICON, 1, &group);
+    out
 }

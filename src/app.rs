@@ -176,6 +176,14 @@ unsafe fn enable(h: HWND, on: bool) {
 
 // ---------------------------------------------------------------------------------------------- icon
 
+/// The app icon built into the exe (resource 1, see build.rs) at a system size, for the window and taskbar.
+fn app_icon(hinst: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> HICON {
+    unsafe {
+        let size = GetSystemMetrics(metric);
+        LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, size, size, LR_SHARED) as HICON
+    }
+}
+
 /// A round tray icon filled with the logo colour, outlined in dark grey; hollow when not connected.
 fn make_icon(size: i32, fill: Option<(u8, u8, u8)>) -> HICON {
     unsafe {
@@ -358,7 +366,6 @@ impl App {
             if !icon.is_null() {
                 let old = std::mem::replace(&mut self.icon, icon);
                 tray_set(self.hwnd, self.icon, &tooltip(&s), false);
-                unsafe { SendMessageW(self.hwnd, WM_SETICON, ICON_SMALL as usize, self.icon as isize) };
                 if !old.is_null() {
                     unsafe { DestroyIcon(old) };
                 }
@@ -1137,12 +1144,12 @@ pub fn run(force: bool) {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: std::ptr::null_mut(),
+            hIcon: app_icon(hinst, SM_CXICON),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
             lpszMenuName: std::ptr::null(),
             lpszClassName: CLASS,
-            hIconSm: std::ptr::null_mut(),
+            hIconSm: app_icon(hinst, SM_CXSMICON),
         };
         RegisterClassExW(&wc);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -1167,8 +1174,6 @@ pub fn run(force: bool) {
             return;
         }
         let ctl = build_controls(hwnd);
-        let big = make_icon(GetSystemMetrics(SM_CXICON), Some((255, 255, 255)));
-        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
 
         let settings = Settings::load();
         cue::set_voice_dir(settings.voice_dir.clone());
