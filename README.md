@@ -6,7 +6,8 @@ Spectrum runs in the background, shows the battery in the tray, and gives the he
 window. It was written clean-room from USB captures of the author's own headset: no Corsair code, sounds or
 other assets are used.
 
-**Version 0.6.0.** Adds basic support for other headsets (volume, mic volume, mute announcements) through
+**Version 0.7.0.** Adds **Headset report…** in the tray menu: a read-only record of what a headset without a
+Spectrum driver exposes and sends, the first step towards supporting it. Version 0.6.0 added basic support for other headsets (volume, mic volume, mute announcements) through
 **Change headset…**. Version 0.5.1 fixed the mic voice prompts being silent or playing over each other. Since
 0.5.0 Spectrum is a single portable `spectrum.exe` (tray app and command-line tool in one, voice set built in),
 with a per-user installer and an optional update check. Version 0.4.2 added a "Battery fully

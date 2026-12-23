@@ -16,6 +16,7 @@
 //!   spectrum brightness [0-100] [--force]   read (no value) or WRITE the LED brightness
 //!   spectrum color <r> <g> <b> [--secs N] [--force]   WRITES lighting frames
 //!   spectrum headset [hs80 | <number>]   list the headsets Windows can see, or choose the one to use
+//!   spectrum report [<number> [secs]]   list headsets to report on, or listen to one (default 20 s; read-only)
 //!   spectrum micvol [0-100 | <dB>dB]   read or set the headset mic volume through Windows
 //!   spectrum tone mute|unmute   play Spectrum's own mute / unmute tones on the headset
 //!   spectrum say mic-off|mic-on|battery-low|battery-critical|battery-full   play a voice prompt on the headset
@@ -353,6 +354,31 @@ fn cmd_headset(args: &[String]) {
         Ok(()) => println!("Now using {name}. If the tray app is running, quit it and start it again."),
         Err(e) => eprintln!("{e}"),
     }
+}
+
+/// `spectrum report [<number> [secs]]`: the headset report's device list, or one recording of one device.
+fn cmd_report(api: &HidApi, args: &[String]) {
+    use spectrum::report;
+    spectrum::audio::com_init();
+    let found = report::candidates(api);
+    let Some(n) = args.first() else {
+        for (i, c) in found.iter().enumerate() {
+            println!("  {:<3} {} ({}) {:04x}:{:04x}", i + 1, c.name, c.brand.unwrap_or("other maker"), c.vid, c.pid);
+        }
+        return println!("{} device(s). Listen with: spectrum report <number> [secs]", found.len());
+    };
+    let Some(headset) = n.parse::<usize>().ok().and_then(|n| found.get(n.checked_sub(1)?)) else {
+        return eprintln!("usage: spectrum report [<number from the list> [secs]]");
+    };
+    let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(20).min(600);
+    let mut session = match report::Session::start(api, headset) {
+        Ok(s) => s,
+        Err(e) => return eprintln!("{e}"),
+    };
+    println!("Listening {secs} s. Use the headset's controls.");
+    thread::sleep(Duration::from_secs(secs));
+    session.step("listen");
+    println!("{}", session.text());
 }
 
 /// `spectrum micvol [0-100 | <n>dB]`: through the Windows endpoint-volume API.
@@ -708,6 +734,7 @@ fn cli() -> Result<(), Box<dyn std::error::Error>> {
         Some("describe") => cmd_describe(&api),
         Some("wheel") => cmd_wheel(&api, &rest),
         Some("wheelkeys") => cmd_wheelkeys(&api, &rest),
+        Some("report") => cmd_report(&api, &rest),
         Some("battery") => cmd_battery(&api, &rest),
         Some("props") => cmd_props(&api, &rest),
         Some("autooff") => cmd_autooff(&api, &rest),
@@ -719,7 +746,7 @@ fn cli() -> Result<(), Box<dyn std::error::Error>> {
             cmd_listen(&api, secs, changes)
         }
         Some(other) => eprintln!(
-            "unknown command '{other}' (use: list | describe | listen | battery | props | autooff | brightness | color | headset | micvol | tone | say | wheel | wheelkeys | sendkeys)"
+            "unknown command '{other}' (use: list | describe | listen | battery | props | autooff | brightness | color | headset | report | micvol | tone | say | wheel | wheelkeys | sendkeys)"
         ),
     }
     Ok(())

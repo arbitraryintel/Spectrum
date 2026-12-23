@@ -6,6 +6,7 @@ pub mod audio;
 pub mod config;
 pub mod device;
 pub mod profile;
+pub mod report;
 pub mod wheel;
 pub mod cue;
 pub mod update;

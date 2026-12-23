@@ -58,6 +58,16 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// Every active endpoint of one direction.
+    pub fn all(flow: EDataFlow) -> Result<Vec<Endpoint>, String> {
+        Ok(endpoints(flow)?
+            .into_iter()
+            .filter_map(|(name, _, dev)| {
+                unsafe { dev.Activate(CLSCTX_ALL, None) }.ok().map(|vol| Endpoint { vol, name })
+            })
+            .collect())
+    }
+
     /// The active microphone of the headset in use.
     pub fn mic() -> Result<Endpoint, String> {
         let p = profile::active();

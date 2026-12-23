@@ -1,6 +1,6 @@
 # Spectrum app (tray + settings window)
 
-Version 0.6.0 (2026-12-23). One portable executable, `spectrum.exe`, does both jobs:
+Version 0.7.0 (2026-12-23). One portable executable, `spectrum.exe`, does both jobs:
 
 | Run | What it is |
 |---|---|
@@ -120,6 +120,19 @@ never bytes to send. The command line does the same: `spectrum headset` lists, `
 
 Tried over USB (2026-12-23) with a Cooler Master MH670 and one other headset, with much the same results: both can
 be added, and the MH670's mute button does not reach Windows. Not yet tried: a headset on a 3.5 mm jack.
+
+## Headset report
+**Headset report…** in the tray menu (command line: `spectrum report`) is for headsets Spectrum has no driver
+for, starting with SteelSeries, Logitech G, Razer, Corsair and HyperX. The owner picks the headset, then uses
+each control when asked. The report holds the USB ids, the HID report descriptors, the reports the headset sent
+at each step and the changes Windows saw in volume and mute. It is saved as `headset-report.txt` next to
+`spectrum.cfg` and nothing is uploaded.
+
+It only listens: nothing is written to the headset and keyboard or mouse interfaces are never opened. It leaves
+out serial numbers and masks ID-like text, but read it before sharing: it names your audio devices.
+
+It cannot show what the maker's app sends to the headset (lighting, sidetone and the like). That needs a USB
+recording, which Spectrum does not do yet.
 
 ## Files
 

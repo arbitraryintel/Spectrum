@@ -6,6 +6,7 @@ use crate::audio::{self, Endpoint};
 use crate::config::{self, MuteCue, Settings, log};
 use crate::cue::{self, Voice};
 use crate::profile::{self, Driver, Profile};
+use crate::report;
 use crate::update::{self, Outcome};
 use crate::wheel::{Action, Actions, KINDS, parse_action};
 use crate::worker::{self, Cmd, Link, Shared, Status};
@@ -70,6 +71,7 @@ const IDM_WHEEL: usize = 202;
 const IDM_COLOR: usize = 203;
 const IDM_QUIT: usize = 204;
 const IDM_UPDATE: usize = 205;
+const IDM_REPORT: usize = 207;
 const IDM_GET: usize = 206;
 const TIMER_UPDATE: usize = 2;
 const NIN_BALLOONUSERCLICK_: u32 = WM_USER + 5;
@@ -992,6 +994,75 @@ fn headset_menu(hwnd: HWND) {
     }
 }
 
+fn report_box(hwnd: HWND, text: &str, flags: u32) -> i32 {
+    let (t, c) = (wide(text), wide("Spectrum \u{2013} headset report"));
+    unsafe { MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), flags | MB_SETFOREGROUND) }
+}
+
+/// Walk the owner of a headset through its controls while listening (report.rs), then save and show the report.
+fn headset_report(hwnd: HWND) {
+    // The boxes run modal loops, so the tray menu could start a second report.
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Err(e) = run_report(hwnd) {
+        log(&format!("headset report: {e}"));
+        report_box(hwnd, &e, MB_OK | MB_ICONWARNING);
+    }
+    BUSY.store(false, Ordering::SeqCst);
+}
+
+fn run_report(hwnd: HWND) -> Result<(), String> {
+    let api = hidapi::HidApi::new().map_err(|e| format!("HID error: {e}"))?;
+    let found = report::candidates(&api);
+    if found.is_empty() {
+        return Err("No headset with its own USB controls was found. Plug in the headset or its dongle (a 3.5 mm or Bluetooth connection has nothing to listen to).".into());
+    }
+    let picked = unsafe {
+        let m = CreatePopupMenu();
+        let title = wide("Which one is the headset?");
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, title.as_ptr());
+        for (i, c) in found.iter().enumerate() {
+            let t = wide(&format!("{} ({})", c.name, c.brand.unwrap_or("other maker")).replace('&', "&&"));
+            AppendMenuW(m, MF_STRING, i + 1, t.as_ptr());
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, std::ptr::null());
+        DestroyMenu(m);
+        (cmd as usize).checked_sub(1)
+    };
+    let Some(headset) = picked.and_then(|i| found.get(i)) else { return Ok(()) };
+    let intro = "This records what your headset sends while you use its controls. Nothing is sent to the headset.\n\n\
+                 Close the maker's app first (Synapse, GG, G HUB, iCUE or NGENUITY).\n\n\
+                 For each step, do what it says and then press OK. Cancel stops early.";
+    if report_box(hwnd, intro, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK {
+        return Ok(());
+    }
+    let mut session = report::Session::start(&api, headset)?;
+    for (i, (title, ask)) in report::STEPS.iter().enumerate() {
+        let text = format!("Step {} of {}\n\n{ask}\n\nPress OK when done.", i + 1, report::STEPS.len());
+        let answer = report_box(hwnd, &text, MB_OKCANCEL);
+        session.step(title);
+        if answer != IDOK {
+            break;
+        }
+    }
+    let file = config::dir().join("headset-report.txt");
+    std::fs::create_dir_all(config::dir()).map_err(|e| e.to_string())?;
+    std::fs::write(&file, session.text().replace('\n', "\r\n")).map_err(|e| format!("could not write {}: {e}", file.display()))?;
+    report_box(
+        hwnd,
+        &format!("Saved to {}\n\nRead it through before sending it: it lists the names of your audio devices.", file.display()),
+        MB_OK | MB_ICONINFORMATION,
+    );
+    let arg = wide(&format!("\"{}\"", file.display()));
+    unsafe { ShellExecuteW(hwnd, w!("open"), w!("notepad.exe"), arg.as_ptr(), std::ptr::null(), SW_SHOWNORMAL) };
+    Ok(())
+}
+
 fn tray_menu(hwnd: HWND) {
     let Some((s, wheel_on, color_on, newer)) = with_app(|a| {
         (a.status.lock().map(|s| s.clone()).unwrap_or_default(), a.settings.wheel_enabled, a.settings.custom_color, a.update.clone())
@@ -1021,6 +1092,7 @@ fn tray_menu(hwnd: HWND) {
         if let Some(r) = &newer {
             add(MF_STRING, IDM_GET, &format!("Update available: {} – download", r.tag));
         }
+        add(MF_STRING, IDM_REPORT, "Headset report…");
         add(MF_STRING, IDM_UPDATE, "Check for updates…");
         add(MF_STRING, IDM_QUIT, "Quit Spectrum");
         SetMenuDefaultItem(m, IDM_SETTINGS as u32, 0);
@@ -1049,6 +1121,7 @@ fn tray_menu(hwnd: HWND) {
                     a.refresh_status();
                 });
             }
+            IDM_REPORT => headset_report(hwnd),
             IDM_UPDATE => start_update_check(hwnd, true),
             IDM_GET => {
                 if let Some(r) = with_app(|a| a.update.clone()).flatten() {
