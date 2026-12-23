@@ -101,6 +101,26 @@ Voice prompts and battery alerts (v0.4, `src/cue.rs`):
 - Test from the command line: `spectrum say mic-off|mic-on|battery-low|battery-critical|battery-full`, and
   `spectrum say battery <percent> [charging]`.
 
+## Other headsets
+**Change headset…** in the settings window lists every playback device Windows can see, each paired with the
+microphone of the same physical device. Picking one gives **basic support**:
+
+- headset volume (on the slider that is Brightness for the HS80) and mic volume;
+- mute announcements (voice or tones) when the microphone is muted **in Windows**. A mute button that only
+  mutes inside the headset is not noticed;
+- your own voice files, start with Windows and the update check.
+
+Lighting, battery, auto shut-off and wheel actions are HS80 only and are greyed out. Spectrum sends nothing to
+another headset over USB, and iCUE does not need to be closed for it. Pick **Corsair HS80 RGB Wireless** in
+the same menu to go back.
+
+The choice is kept in `headset.cfg` (next to `spectrum.cfg`). It only names a driver and two Windows devices,
+never bytes to send. The command line does the same: `spectrum headset` lists, `spectrum headset <number>` or
+`spectrum headset hs80` chooses (restart the tray app afterwards).
+
+Tried over USB (2026-12-23) with a Cooler Master MH670 and one other headset, with much the same results: both can
+be added, and the MH670's mute button does not reach Windows. Not yet tried: a headset on a 3.5 mm jack.
+
 ## Files
 
 `%APPDATA%\Spectrum\`:

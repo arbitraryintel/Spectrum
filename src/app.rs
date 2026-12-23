@@ -2,9 +2,10 @@
 //! (`worker.rs`); this thread only shows its status and sends it commands. Mic volume is set from here
 //! (COM, Windows endpoint-volume API).
 
-use crate::audio::{self, Mic};
+use crate::audio::{self, Endpoint};
 use crate::config::{self, MuteCue, Settings, log};
 use crate::cue::{self, Voice};
+use crate::profile::{self, Driver, Profile};
 use crate::update::{self, Outcome};
 use crate::wheel::{Action, Actions, KINDS, parse_action};
 use crate::worker::{self, Cmd, Link, Shared, Status};
@@ -58,6 +59,11 @@ const ID_ALERT_CRIT_SPIN: u16 = 125;
 const ID_ALERT_APPLY: u16 = 126;
 const ID_UPDATE_CHK: u16 = 127;
 const ID_UPDATE_NOW: u16 = 128;
+const ID_LIGHT_GROUP: u16 = 129;
+const ID_BRIGHT_LABEL: u16 = 130;
+const ID_HEADSET: u16 = 131;
+/// "Change headset" menu: this id is the HS80, the ones after it are the headsets Windows can see.
+const IDM_HEADSET_FIRST: usize = 300;
 // Tray menu ids.
 const IDM_SETTINGS: usize = 201;
 const IDM_WHEEL: usize = 202;
@@ -127,7 +133,9 @@ struct App {
     icon: HICON,
     icon_key: Option<(u8, u8, u8, bool)>,
     tip: String,
-    mic: Option<Mic>,
+    mic: Option<Endpoint>,
+    /// Playback volume of a Windows-only headset (on the brightness slider).
+    speaker: Option<Endpoint>,
     mic_touched: Option<Instant>,
     custom_colors: [COLORREF; 16],
     /// A newer release found by a check (shown in the tray menu).
@@ -267,9 +275,18 @@ fn link_text(s: &Status) -> String {
     match &s.link {
         Link::Starting => "Starting…".into(),
         Link::Blocked(p) => format!("Waiting: close iCUE / Corsair services ({}). Spectrum retries every few seconds.", p.join(", ")),
+        Link::NoDongle(e) if profile::active().driver == Driver::Windows => format!("{e}."),
         Link::NoDongle(e) => format!("Dongle not found ({e})."),
         Link::HeadsetOff => "Dongle found; headset off or out of range.".into(),
         Link::Connected => "Headset connected".into(),
+    }
+}
+
+fn tooltip_name() -> String {
+    let p = profile::active();
+    match p.driver {
+        Driver::Hs80 => "Spectrum HS80".into(),
+        Driver::Windows => format!("Spectrum\n{}", p.name),
     }
 }
 
@@ -282,7 +299,7 @@ fn mic_text(s: &Status) -> Option<&'static str> {
 }
 
 fn tooltip(s: &Status) -> String {
-    let mut t = String::from("Spectrum HS80");
+    let mut t = tooltip_name();
     match s.link {
         Link::Connected => {
             if let Some(b) = battery_text(s) {
@@ -294,6 +311,7 @@ fn tooltip(s: &Status) -> String {
         }
         Link::HeadsetOff => t += "\nHeadset off",
         Link::Blocked(_) => t += "\nWaiting for iCUE to close",
+        Link::NoDongle(_) if profile::active().driver == Driver::Windows => t += "\nHeadset not found",
         Link::NoDongle(_) => t += "\nDongle not found",
         Link::Starting => {}
     }
@@ -391,8 +409,15 @@ impl App {
                 line += "\nHeadset held in software mode (wheel presses and colour active).";
             }
             set_text(c.status, &line);
-            for h in [c.bright, c.auto_chk, c.auto_edit, c.auto_spin, c.auto_apply] {
-                enable(h, connected);
+            let hs80 = profile::active().driver == Driver::Hs80;
+            for h in [c.auto_chk, c.auto_edit, c.auto_spin, c.auto_apply] {
+                enable(h, hs80 && connected);
+            }
+            if hs80 {
+                enable(c.bright, connected);
+            } else {
+                line += "\nBasic support: volume, mic volume and mute announcements.";
+                set_text(c.status, &line);
             }
             if s.brightness != self.shown.brightness {
                 if let Some(b) = s.brightness {
@@ -416,11 +441,12 @@ impl App {
 
     /// Read the mic level from Windows (unless the user is moving the slider).
     fn refresh_mic(&mut self) {
+        self.refresh_volume();
         if self.mic_touched.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             return;
         }
         if self.mic.is_none() {
-            self.mic = Mic::find().ok();
+            self.mic = Endpoint::mic().ok();
         }
         let c = self.ctl;
         let level = self.mic.as_ref().map(|m| (m.level(), m.db()));
@@ -437,6 +463,94 @@ impl App {
                     set_text(c.mic_val, "n/a");
                 }
             }
+        }
+    }
+
+    /// Windows-only headsets: the brightness row shows the playback volume instead.
+    fn refresh_volume(&mut self) {
+        if profile::active().driver != Driver::Windows {
+            return;
+        }
+        if self.speaker.is_none() {
+            self.speaker = Endpoint::speaker().ok();
+        }
+        let c = self.ctl;
+        let level = self.speaker.as_ref().map(Endpoint::level);
+        unsafe {
+            match level {
+                Some(Ok(l)) => {
+                    enable(c.bright, true);
+                    SendMessageW(c.bright, TBM_SETPOS, 1, (l * 100.0).round() as isize);
+                    set_text(c.bright_val, &format!("{:.0}%", l * 100.0));
+                }
+                _ => {
+                    self.speaker = None; // endpoint gone; look again next time
+                    enable(c.bright, false);
+                    set_text(c.bright_val, "n/a");
+                }
+            }
+        }
+    }
+
+    /// Show the controls that the headset in use has; grey out or hide the rest.
+    fn apply_profile(&mut self) {
+        let p = profile::active();
+        let hs80 = p.driver == Driver::Hs80;
+        let title = if hs80 { "Spectrum \u{2013} HS80".to_string() } else { format!("Spectrum \u{2013} {}", p.name) };
+        unsafe {
+            set_text(self.hwnd, &title);
+            let item = |id: u16| GetDlgItem(self.hwnd, id as i32);
+            set_text(item(ID_LIGHT_GROUP), if hs80 { "Logo lighting" } else { "Headset volume" });
+            set_text(item(ID_BRIGHT_LABEL), if hs80 { "Brightness" } else { "Volume" });
+            for id in [ID_CUSTOM, ID_SWATCH, ID_CHOOSE] {
+                ShowWindow(item(id), if hs80 { SW_SHOW } else { SW_HIDE });
+            }
+            let hs80_only = [
+                ID_ALERT_CHK, ID_ALERT_LOW, ID_ALERT_LOW_SPIN, ID_ALERT_CRIT, ID_ALERT_CRIT_SPIN, ID_ALERT_APPLY,
+                ID_WHEEL_CHK, ID_WHEEL_APPLY,
+            ];
+            for id in hs80_only.into_iter().chain(ID_KIND) {
+                enable(item(id), hs80);
+            }
+            if hs80 {
+                self.update_arg_enabled();
+            } else {
+                for id in ID_ARG.into_iter().chain([ID_AUTO_CHK, ID_AUTO_EDIT, ID_AUTO_SPIN, ID_AUTO_APPLY]) {
+                    enable(item(id), false);
+                }
+                SendMessageW(self.ctl.bright, TBM_SETPOS, 1, 0);
+                set_text(self.ctl.bright_val, "");
+            }
+        }
+    }
+
+    /// Switch to the headset picked in the menu.
+    fn change_headset(&mut self, p: Profile) {
+        if p == profile::active() {
+            return;
+        }
+        let name = p.name.clone();
+        if let Err(e) = profile::choose(p.clone()) {
+            log(&e);
+            unsafe { set_text(self.ctl.last, &e) };
+            return;
+        }
+        self.mic = None;
+        self.speaker = None;
+        self.mic_touched = None;
+        self.shown = Status::default();
+        self.send(Cmd::SetProfile(p));
+        self.apply_profile();
+        self.refresh_mic();
+        unsafe { set_text(self.ctl.last, &format!("Now using {name}.")) };
+    }
+
+    fn volume_changed(&mut self) {
+        let pos = unsafe { SendMessageW(self.ctl.bright, TBM_GETPOS, 0, 0) } as f32 / 100.0;
+        unsafe { set_text(self.ctl.bright_val, &format!("{:.0}%", pos * 100.0)) };
+        if let Some(Err(e)) = self.speaker.as_ref().map(|s| s.set_level(pos)) {
+            unsafe { set_text(self.ctl.last, &format!("volume not set: {e}")) };
+            self.speaker = None;
         }
     }
 
@@ -573,11 +687,11 @@ unsafe fn build_controls(hwnd: HWND) -> Ctls {
 
         let status = st("Starting…", (12, 10, 436, 38));
 
-        group("Logo lighting", (12, 52, 436, 92));
+        child(hwnd, f, w!("BUTTON"), "Logo lighting", BS_GROUPBOX as u32, (12, 52, 436, 92), ID_LIGHT_GROUP);
         let custom = check("Custom logo colour", (24, 74, 160, 22), ID_CUSTOM);
         let swatch = child(hwnd, f, w!("STATIC"), "", SS_NOTIFY_ | WS_BORDER, (190, 74, 40, 22), ID_SWATCH);
         button("Choose colour…", (240, 72, 130, 26), ID_CHOOSE);
-        st("Brightness", (24, 110, 80, 20));
+        child(hwnd, f, w!("STATIC"), "Brightness", 0, (24, 110, 80, 20), ID_BRIGHT_LABEL);
         let bright = slider((104, 105, 250, 30), ID_BRIGHT);
         let bright_val = st("", (360, 110, 80, 20));
 
@@ -646,6 +760,7 @@ unsafe fn build_controls(hwnd: HWND) -> Ctls {
         let _ = button("Apply wheel actions", (24, 464 + DY, 150, 26), ID_WHEEL_APPLY);
         let wheel_msg = st("", (184, 469 + DY, 256, 20));
 
+        let _ = button("Change headset\u{2026}", (292, 502 + DY, 156, 26), ID_HEADSET);
         let autostart = check("Start Spectrum with Windows", (12, 506 + DY, 250, 22), ID_AUTOSTART);
         let update_chk = check("Check for updates daily", (12, 534 + DY, 190, 22), ID_UPDATE_CHK);
         let _ = button("Check for updates now", (292, 532 + DY, 156, 26), ID_UPDATE_NOW);
@@ -841,6 +956,42 @@ fn update_tick(hwnd: HWND) {
     }
 }
 
+/// The "Change headset" menu: the HS80, then every other headset Windows can see now.
+fn headset_menu(hwnd: HWND) {
+    let found = audio::headsets().unwrap_or_else(|e| {
+        log(&e);
+        Vec::new()
+    });
+    let current = profile::active();
+    let mut choices = vec![Profile::hs80()];
+    choices.extend(found);
+    // The menu runs a modal loop: outside the APP borrow.
+    let picked = unsafe {
+        let m = CreatePopupMenu();
+        for (i, p) in choices.iter().enumerate() {
+            let text = match p.driver {
+                Driver::Hs80 => format!("{} (full support)", p.name),
+                Driver::Windows if p.mic.is_empty() => format!("{} (no microphone)", p.speaker),
+                Driver::Windows => p.speaker.clone(),
+            };
+            let t = wide(&text.replace('&', "&&"));
+            let checked = if p.driver == current.driver && p.speaker == current.speaker { MF_CHECKED } else { 0 };
+            AppendMenuW(m, MF_STRING | checked, IDM_HEADSET_FIRST + i, t.as_ptr());
+            if i == 0 {
+                AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+            }
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
+        DestroyMenu(m);
+        (cmd as usize).checked_sub(IDM_HEADSET_FIRST)
+    };
+    if let Some(p) = picked.and_then(|i| choices.into_iter().nth(i)) {
+        with_app(|a| a.change_headset(p));
+    }
+}
+
 fn tray_menu(hwnd: HWND) {
     let Some((s, wheel_on, color_on, newer)) = with_app(|a| {
         (a.status.lock().map(|s| s.clone()).unwrap_or_default(), a.settings.wheel_enabled, a.settings.custom_color, a.update.clone())
@@ -863,8 +1014,9 @@ fn tray_menu(hwnd: HWND) {
         }
         add(MF_SEPARATOR, 0, "");
         add(MF_STRING, IDM_SETTINGS, "Settings…");
-        add(MF_STRING | if wheel_on { MF_CHECKED } else { 0 }, IDM_WHEEL, "Wheel press actions");
-        add(MF_STRING | if color_on { MF_CHECKED } else { 0 }, IDM_COLOR, "Custom logo colour");
+        let hs80_only = if profile::active().driver == Driver::Hs80 { 0 } else { MF_GRAYED };
+        add(MF_STRING | hs80_only | if wheel_on { MF_CHECKED } else { 0 }, IDM_WHEEL, "Wheel press actions");
+        add(MF_STRING | hs80_only | if color_on { MF_CHECKED } else { 0 }, IDM_COLOR, "Custom logo colour");
         add(MF_SEPARATOR, 0, "");
         if let Some(r) = &newer {
             add(MF_STRING, IDM_GET, &format!("Update available: {} – download", r.tag));
@@ -925,6 +1077,7 @@ fn quit(hwnd: HWND) {
 
 fn on_command(hwnd: HWND, id: u16, code: u32) {
     match (id, code) {
+        (ID_HEADSET, BN_CLICKED_) => headset_menu(hwnd),
         (ID_CHOOSE, BN_CLICKED_) => choose_color(hwnd),
         (ID_SWATCH, STN_CLICKED_) => choose_color(hwnd),
         (ID_CUSTOM, BN_CLICKED_) => {
@@ -1064,6 +1217,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let h = lp as HWND;
                     if h == a.ctl.mic {
                         a.mic_changed();
+                    } else if h == a.ctl.bright && profile::active().driver == Driver::Windows {
+                        a.volume_changed();
                     } else if h == a.ctl.bright {
                         let p = SendMessageW(a.ctl.bright, TBM_GETPOS, 0, 0) as u16;
                         set_text(a.ctl.bright_val, &format!("{p}%"));
@@ -1215,11 +1370,14 @@ pub fn run(force: bool) {
             icon_key: None,
             tip: String::new(),
             mic: None,
+            speaker: None,
             mic_touched: None,
             custom_colors: [0x00ffffff; 16],
             update: None,
         };
+        let mut app = app;
         app.fill_wheel();
+        app.apply_profile();
         app.send_color();
         app.send_wheel();
         app.send_cues();
@@ -1229,7 +1387,7 @@ pub fn run(force: bool) {
         let icon = make_icon(GetSystemMetrics(SM_CXSMICON), None);
         with_app(|a| {
             a.icon = icon;
-            a.tip = "Spectrum HS80".into();
+            a.tip = tooltip_name();
             tray_set(hwnd, icon, &a.tip, true);
             a.refresh_status();
         });

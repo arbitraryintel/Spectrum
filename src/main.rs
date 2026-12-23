@@ -15,6 +15,7 @@
 //!   spectrum autooff [off|1-99] [--force]   read (no value) or WRITE the auto shut-off
 //!   spectrum brightness [0-100] [--force]   read (no value) or WRITE the LED brightness
 //!   spectrum color <r> <g> <b> [--secs N] [--force]   WRITES lighting frames
+//!   spectrum headset [hs80 | <number>]   list the headsets Windows can see, or choose the one to use
 //!   spectrum micvol [0-100 | <dB>dB]   read or set the headset mic volume through Windows
 //!   spectrum tone mute|unmute   play Spectrum's own mute / unmute tones on the headset
 //!   spectrum say mic-off|mic-on|battery-low|battery-critical|battery-full   play a voice prompt on the headset
@@ -323,14 +324,45 @@ fn cmd_battery(api: &HidApi, args: &[String]) {
     }
 }
 
+/// `spectrum headset [hs80 | <number>]`: show the headset in use and the ones that can be added, or choose one.
+fn cmd_headset(args: &[String]) {
+    use spectrum::profile::{self, Profile};
+    spectrum::audio::com_init();
+    let found = match spectrum::audio::headsets() {
+        Ok(h) => h,
+        Err(e) => return eprintln!("{e}"),
+    };
+    let chosen = match args.first().map(String::as_str) {
+        None => {
+            println!("In use: {}", profile::active().name);
+            println!("  hs80  Corsair HS80 RGB Wireless (full support)");
+            for (i, p) in found.iter().enumerate() {
+                let mic = if p.mic.is_empty() { "no microphone" } else { p.mic.as_str() };
+                println!("  {:<4}  {}  |  {mic}", i + 1, p.speaker);
+            }
+            return println!("Choose with: spectrum headset <hs80 or number>");
+        }
+        Some("hs80") => Profile::hs80(),
+        Some(n) => match n.parse::<usize>().ok().and_then(|n| found.get(n.checked_sub(1)?)) {
+            Some(p) => p.clone(),
+            None => return eprintln!("usage: spectrum headset [hs80 | <number from the list>]"),
+        },
+    };
+    let name = chosen.name.clone();
+    match profile::choose(chosen) {
+        Ok(()) => println!("Now using {name}. If the tray app is running, quit it and start it again."),
+        Err(e) => eprintln!("{e}"),
+    }
+}
+
 /// `spectrum micvol [0-100 | <n>dB]`: through the Windows endpoint-volume API.
 fn cmd_micvol(args: &[String]) {
     spectrum::audio::com_init();
-    let mic = match spectrum::audio::Mic::find() {
+    let mic = match spectrum::audio::Endpoint::mic() {
         Ok(m) => m,
         Err(e) => return eprintln!("{e}"),
     };
-    let show = |mic: &spectrum::audio::Mic| match (mic.level(), mic.db()) {
+    let show = |mic: &spectrum::audio::Endpoint| match (mic.level(), mic.db()) {
         (Ok(l), Ok(db)) => println!("{}: {:.0}% ({db:.1} dB)", mic.name, l * 100.0),
         (a, b) => eprintln!("read failed: {:?} {:?}", a.err(), b.err()),
     };
@@ -609,6 +641,10 @@ fn cli() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if first.as_deref() == Some("headset") {
+        cmd_headset(&rest);
+        return Ok(());
+    }
     if first.as_deref() == Some("micvol") {
         cmd_micvol(&rest);
         return Ok(());
@@ -683,7 +719,7 @@ fn cli() -> Result<(), Box<dyn std::error::Error>> {
             cmd_listen(&api, secs, changes)
         }
         Some(other) => eprintln!(
-            "unknown command '{other}' (use: list | describe | listen | battery | props | autooff | brightness | color | micvol | tone | say | wheel | wheelkeys | sendkeys)"
+            "unknown command '{other}' (use: list | describe | listen | battery | props | autooff | brightness | color | headset | micvol | tone | say | wheel | wheelkeys | sendkeys)"
         ),
     }
     Ok(())

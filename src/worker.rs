@@ -3,8 +3,10 @@
 //! press actions, applies settings, and restores hardware mode when it stops.
 
 use crate::config::{MuteCue, log};
+use crate::audio::{self, Endpoint};
 use crate::cue::{self, Voice};
 use crate::device::{self, Battery, DONGLE, Event, HEADSET, prop};
+use crate::profile::{self, Driver, Profile};
 use crate::wheel::{Actions, Press, PressDetector, run_action};
 use hidapi::{HidApi, HidDevice};
 use std::{
@@ -23,6 +25,8 @@ pub enum Cmd {
     /// What to play on mute / unmute while holding software mode, and the battery alert levels
     /// (low %, critical %) or None for no alerts.
     SetCues { mute: MuteCue, alerts: Option<(u8, u8)> },
+    /// Switch to another headset (already saved and made active by the sender).
+    SetProfile(Profile),
     Quit,
 }
 
@@ -60,6 +64,8 @@ const MODE_CHECK_EVERY: Duration = Duration::from_secs(1);
 const COLOR_EVERY: Duration = Duration::from_millis(400);
 const RETRY_EVERY: Duration = Duration::from_secs(3);
 const CONFLICT_CHECK_EVERY: Duration = Duration::from_secs(10);
+/// How often the mute state of a Windows-only headset is read.
+const MUTE_EVERY: Duration = Duration::from_millis(200);
 const LONG_PRESS: Duration = Duration::from_millis(500);
 const DOUBLE_GAP: Duration = Duration::from_millis(300);
 
@@ -72,6 +78,9 @@ struct Worker {
     status: Shared,
     notify: Box<dyn Fn() + Send>,
     force: bool,
+    driver: Driver,
+    /// The microphone of a Windows-only headset, while it is plugged in.
+    mic: Option<Endpoint>,
     api: Option<HidApi>,
     conn: Option<Conn>,
     headset_ok: bool,
@@ -128,6 +137,8 @@ pub fn spawn(force: bool, notify: Box<dyn Fn() + Send>) -> (mpsc::Sender<Cmd>, S
                 status: st,
                 notify,
                 force,
+                driver: profile::active().driver,
+                mic: None,
                 api: None,
                 conn: None,
                 headset_ok: false,
@@ -177,9 +188,10 @@ impl Worker {
 
     fn run(&mut self, rx: mpsc::Receiver<Cmd>) {
         log("worker started");
+        audio::com_init();
         loop {
             // Commands. While disconnected, wait on the channel instead of spinning.
-            let wait = if self.conn.is_none() { Duration::from_millis(200) } else { Duration::ZERO };
+            let wait = if self.conn.is_none() { MUTE_EVERY } else { Duration::ZERO };
             let first = if wait.is_zero() { rx.try_recv().ok() } else { rx.recv_timeout(wait).ok() };
             let mut cmds: Vec<Cmd> = first.into_iter().collect();
             while let Ok(c) = rx.try_recv() {
@@ -198,11 +210,60 @@ impl Worker {
                 return;
             }
 
+            if self.driver == Driver::Windows {
+                self.watch_windows();
+                continue;
+            }
             if self.conn.is_none() {
                 self.try_connect();
                 continue;
             }
             self.tick();
+        }
+    }
+
+    /// A headset known only to Windows: no HID traffic, just follow its mic mute and whether it is there.
+    fn watch_windows(&mut self) {
+        // Looked up again every few seconds, so an unplugged headset is noticed.
+        if self.last_try.is_none_or(|t| t.elapsed() >= RETRY_EVERY) {
+            self.last_try = Some(Instant::now());
+            self.mic = Endpoint::mic().ok();
+            // No mic (or it is unplugged): the headset counts as there if its playback device is.
+            let link = if self.mic.is_some() || Endpoint::speaker().is_ok() {
+                Link::Connected
+            } else {
+                Link::NoDongle("Headset not found".into())
+            };
+            if self.status.lock().map(|s| s.link != link).unwrap_or(true) {
+                self.update(|s| s.link = link);
+            }
+        }
+        let Some(mic) = self.mic.as_ref() else { return };
+        match mic.muted() {
+            Ok(m) => {
+                let before = self.status.lock().ok().and_then(|s| s.mic_muted);
+                if before != Some(m) {
+                    // The first reading is the starting state, not a change.
+                    if before.is_some() {
+                        log(if m { "microphone muted" } else { "microphone unmuted" });
+                        self.play_mute_cue(m);
+                    }
+                    self.update(|s| s.mic_muted = Some(m));
+                }
+            }
+            Err(e) => {
+                log(&format!("microphone lost: {e}"));
+                self.mic = None;
+                self.update(|s| s.mic_muted = None);
+            }
+        }
+    }
+
+    fn play_mute_cue(&self, muted: bool) {
+        match self.mute_cue {
+            MuteCue::Off => {}
+            MuteCue::Tone => cue::play_mute_tone(muted),
+            MuteCue::Voice => cue::play_voice(if muted { Voice::MicOff } else { Voice::MicOn }),
         }
     }
 
@@ -524,11 +585,7 @@ impl Worker {
                 let changed = self.status.lock().map(|s| s.mic_muted != Some(m)).unwrap_or(true);
                 // In software mode the headset plays no cue of its own, so play ours.
                 if changed && self.holding {
-                    match self.mute_cue {
-                        MuteCue::Off => {}
-                        MuteCue::Tone => cue::play_mute_tone(m),
-                        MuteCue::Voice => cue::play_voice(if m { Voice::MicOff } else { Voice::MicOn }),
-                    }
+                    self.play_mute_cue(m);
                 }
                 self.update(|s| s.mic_muted = Some(m));
             }
@@ -589,6 +646,24 @@ impl Worker {
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Quit => {}
+            Cmd::SetProfile(p) => {
+                // Give the old headset back first, then start over.
+                self.release();
+                self.driver = p.driver;
+                self.conn = None;
+                self.mic = None;
+                self.headset_ok = false;
+                self.holding = false;
+                self.dongle_sw = false;
+                self.lighting_open = false;
+                self.last_try = None;
+                self.last_battery = None;
+                self.alerted = 0;
+                self.full_armed = false;
+                self.logged_state = None;
+                log(&format!("headset: {}", p.name));
+                self.update(|s| *s = Status::default());
+            }
             Cmd::SetBrightness(p) => {
                 let r = self.with_software(|c| {
                     device::write_brightness(c, p)?;

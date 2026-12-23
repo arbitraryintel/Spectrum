@@ -44,6 +44,9 @@ Not included: firmware updates, pairing, EQ, sidetone, and Mic Boost. iCUE's Mic
 the PC by Corsair's audio driver, not a headset setting; use your chat app's input volume instead (Discord's goes
 up to 200 %).
 
+Other headsets get basic support (volume, mic volume, mute announcements): **Change headset…** in the settings
+window. See docs/app.md.
+
 ## Requirements
 
 - Windows 10 or 11 and the HS80 RGB Wireless with its USB dongle.

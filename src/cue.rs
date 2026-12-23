@@ -1,5 +1,5 @@
-//! Audio cues played on the headset's own playback endpoint (friendly name containing "HS80"), through WASAPI
-//! shared mode:
+//! Audio cues played on the playback endpoint of the headset in use (`profile.rs`), through WASAPI shared
+//! mode:
 //! - mute / unmute tones (generated sine blips),
 //! - voice prompts "Mic off", "Mic on", "Battery low", "Battery critical", "Battery fully charged".
 //!
@@ -15,17 +15,13 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eRender,
+    AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eRender,
 };
 use windows::Win32::Media::Speech::{ISpStream, ISpVoice, SPF_IS_NOT_XML, SpStream, SpVoice};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ, STREAM_SEEK_SET};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STREAM_SEEK_SET};
 use windows::core::{GUID, HSTRING, Interface};
-
-const NAME_MATCH: &str = "HS80";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Voice {
@@ -603,20 +599,12 @@ enum SampleKind {
 /// every channel, written as the buffer drains.
 fn play_samples(samples: &[f32], rate: u32) -> Result<(), String> {
     unsafe {
-        let en: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| format!("audio enumerator: {e}"))?;
-        let list = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).map_err(|e| e.to_string())?;
-        let mut device = None;
-        for i in 0..list.GetCount().map_err(|e| e.to_string())? {
-            let Ok(dev) = list.Item(i) else { continue };
-            let Ok(store) = dev.OpenPropertyStore(STGM_READ) else { continue };
-            let Ok(v) = store.GetValue(&PKEY_Device_FriendlyName) else { continue };
-            if v.to_string().contains(NAME_MATCH) {
-                device = Some(dev);
-                break;
-            }
-        }
-        let dev = device.ok_or("headset playback device not found")?;
+        let headset = crate::profile::active();
+        let dev = crate::audio::endpoints(eRender)?
+            .into_iter()
+            .find(|e| headset.matches(&headset.speaker, &e.0))
+            .map(|e| e.2)
+            .ok_or("headset playback device not found")?;
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).map_err(|e| e.to_string())?;
 
         let fmt_ptr = client.GetMixFormat().map_err(|e| e.to_string())?;

@@ -1,9 +1,11 @@
-//! Spectrum: control for the Corsair HS80 RGB Wireless headset (clean-room; see docs/).
+//! Spectrum: headset control. Full support for the Corsair HS80 RGB Wireless (clean-room; see docs/), basic
+//! support for any headset Windows can see (profile.rs).
 
 pub mod app;
 pub mod audio;
 pub mod config;
 pub mod device;
+pub mod profile;
 pub mod wheel;
 pub mod cue;
 pub mod update;
