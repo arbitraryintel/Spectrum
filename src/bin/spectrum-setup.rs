@@ -38,7 +38,7 @@ const UNINSTALLER: &str = "Uninstall.exe";
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectrum";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Spectrum";
-const HOME_PAGE: &str = "https://github.com/dwwarren83/Spectrum";
+const HOME_PAGE: &str = "https://github.com/arbitraryintel/Spectrum";
 /// Same name as the tray app's single-instance mutex (app.rs): present while Spectrum is running.
 const RUNNING_MUTEX: &str = "Local\\Spectrum.HS80.Tray";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;

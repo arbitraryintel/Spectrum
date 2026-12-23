@@ -619,7 +619,7 @@ fn cli() -> Result<(), Box<dyn std::error::Error>> {
             Some(w @ ("mute" | "unmute")) => {
                 spectrum::cue::play_mute_tone(w == "mute");
                 // The cue plays on its own thread; give it time to finish before the process exits.
-                std::thread::sleep(Duration::from_millis(600));
+                std::thread::sleep(spectrum::cue::OVERHEAD);
                 println!("played the {w} tones (see spectrum.log if nothing was heard)");
             }
             _ => eprintln!("usage: spectrum tone mute|unmute"),
@@ -641,7 +641,7 @@ fn cli() -> Result<(), Box<dyn std::error::Error>> {
             match cue::battery_level_samples(Some((pct, charging))) {
                 Ok((s, rate)) => {
                     cue::play_battery_level(Some((pct, charging)));
-                    std::thread::sleep(Duration::from_millis(s.len() as u64 * 1000 / rate as u64 + 500));
+                    std::thread::sleep(Duration::from_millis(s.len() as u64 * 1000 / rate as u64) + cue::OVERHEAD);
                     println!("said battery {pct:.0} %{}", if charging { ", charging" } else { "" });
                 }
                 Err(e) => eprintln!("could not make the battery prompt: {e}"),
@@ -656,7 +656,7 @@ fn cli() -> Result<(), Box<dyn std::error::Error>> {
                     Ok((s, rate)) => {
                         cue::play_voice(v);
                         // Plays on its own thread: wait for it before the process exits.
-                        std::thread::sleep(Duration::from_millis(s.len() as u64 * 1000 / rate as u64 + 500));
+                        std::thread::sleep(Duration::from_millis(s.len() as u64 * 1000 / rate as u64) + cue::OVERHEAD);
                         println!("said '{}' from {source}", v.phrase());
                     }
                     Err(e) => eprintln!("could not make '{}': {e}", v.phrase()),

@@ -124,9 +124,21 @@ pub fn is_reply(buf: &[u8], want: u8) -> bool {
     buf.len() >= 8 && buf[0] == 0x01 && buf[2] == want
 }
 
+/// Throw away replies still queued from earlier commands. A reply does not say which property it is for, so a
+/// late one would be read as the answer to the next command (a battery level taken for the mode or the state).
+fn drain(dev: &HidDevice) {
+    let mut buf = [0u8; 64];
+    for _ in 0..64 {
+        if !matches!(dev.read_timeout(&mut buf, 0), Ok(n) if n > 0) {
+            break;
+        }
+    }
+}
+
 /// Send one command frame and return the reply whose command byte matches (skips status packets).
 pub fn transact(dev: &HidDevice, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let f = command_frame(bytes).ok_or("internal error: malformed command frame")?;
+    drain(dev);
     dev.write(&f).map_err(|e| format!("write error: {e}"))?;
     let want = bytes[2];
     let mut buf = [0u8; 64];

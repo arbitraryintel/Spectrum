@@ -11,6 +11,9 @@
 //! While Spectrum holds the headset in software mode the headset stays silent when the mic boom is flipped
 //! (user test 2026-12-18), which is why Spectrum plays these itself.
 
+use std::collections::VecDeque;
+use std::sync::OnceLock;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
@@ -186,24 +189,96 @@ const MUTE: [f32; 2] = [494.0, 330.0];
 const SAPI_GAIN: f32 = 0.6;
 const SAPI_RATE: u32 = 48_000;
 
-/// Play the mute / unmute tones on a short-lived thread so the caller never waits for audio.
+/// Play the mute / unmute tones. Returns at once: the player thread does the work.
 pub fn play_mute_tone(muted: bool) {
-    let notes = if muted { MUTE } else { UNMUTE };
-    spawn(move || Ok((render_tones(&notes, SAPI_RATE), SAPI_RATE)));
+    enqueue(Job::MuteTone(muted));
 }
 
-/// Play a voice prompt (the user's WAV file, else the Windows voice) on a short-lived thread.
+/// Play a voice prompt (the user's WAV file, else the Windows voice). Returns at once.
 pub fn play_voice(v: Voice) {
-    spawn(move || voice_samples(v));
+    enqueue(Job::Voice(v));
 }
 
-fn spawn(make: impl FnOnce() -> Result<(Vec<f32>, u32), String> + Send + 'static) {
-    let _ = std::thread::Builder::new().name("spectrum-cue".into()).spawn(move || {
-        crate::audio::com_init();
-        if let Err(e) = make().and_then(|(s, rate)| play_samples(&s, rate)) {
+// ---------------------------------------------------------------------------------------------- player
+
+/// Silence played ahead of every cue, so the wireless link is awake when the sound starts and a short prompt
+/// does not lose its beginning.
+const LEAD_IN_MS: u32 = 300;
+/// A mic cue waits until the boom has been still this long, so a boom that bounces (or is flipped back and
+/// forth) gives one cue, for where it ended up.
+const MIC_SETTLE: Duration = Duration::from_millis(250);
+/// The longest a cue can take to start and finish beyond the length of its sound (for callers that must wait
+/// before the process exits).
+pub const OVERHEAD: Duration = Duration::from_millis(1200);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Job {
+    MuteTone(bool),
+    Voice(Voice),
+    Level(Option<(f32, bool)>),
+}
+
+impl Job {
+    fn is_mic(&self) -> bool {
+        matches!(self, Job::MuteTone(_) | Job::Voice(Voice::MicOff | Voice::MicOn))
+    }
+
+    fn samples(self) -> Result<(Vec<f32>, u32), String> {
+        match self {
+            Job::MuteTone(muted) => Ok((render_tones(if muted { &MUTE } else { &UNMUTE }, SAPI_RATE), SAPI_RATE)),
+            Job::Voice(v) => voice_samples(v),
+            Job::Level(level) => battery_level_samples(level),
+        }
+    }
+}
+
+/// Add a cue to the waiting ones. A newer mic cue replaces one not yet played; the others play in order.
+fn add_job(waiting: &mut VecDeque<Job>, job: Job) {
+    if job.is_mic() {
+        waiting.retain(|j| !j.is_mic());
+    }
+    waiting.push_back(job);
+}
+
+/// Hand a cue to the single player thread. One thread means cues never play on top of each other.
+fn enqueue(job: Job) {
+    static PLAYER: OnceLock<Sender<Job>> = OnceLock::new();
+    let player = PLAYER.get_or_init(|| {
+        let (tx, rx) = channel();
+        let _ = std::thread::Builder::new().name("spectrum-cue".into()).spawn(move || player_loop(rx));
+        tx
+    });
+    if player.send(job).is_err() {
+        crate::config::log("cue not played: the player thread has stopped");
+    }
+}
+
+fn player_loop(rx: Receiver<Job>) {
+    crate::audio::com_init();
+    let mut waiting = VecDeque::new();
+    loop {
+        if waiting.is_empty() {
+            let Ok(job) = rx.recv() else { return };
+            add_job(&mut waiting, job);
+        }
+        while waiting.iter().any(Job::is_mic) {
+            let Ok(job) = rx.recv_timeout(MIC_SETTLE) else { break };
+            add_job(&mut waiting, job);
+        }
+        while let Ok(job) = rx.try_recv() {
+            add_job(&mut waiting, job);
+        }
+        let Some(job) = waiting.pop_front() else { continue };
+        if let Err(e) = job.samples().and_then(|(s, rate)| play_samples(&with_lead_in(s, rate), rate)) {
             crate::config::log(&format!("cue not played: {e}"));
         }
-    });
+    }
+}
+
+fn with_lead_in(samples: Vec<f32>, rate: u32) -> Vec<f32> {
+    let mut out = vec![0.0; (rate * LEAD_IN_MS / 1000) as usize];
+    out.extend(samples);
+    out
 }
 
 /// Mono samples for a voice prompt and their sample rate.
@@ -254,10 +329,10 @@ fn check_rate(rate: u32) -> Result<(), String> {
     if (1_000..=384_000).contains(&rate) { Ok(()) } else { Err(format!("unsupported sample rate {rate}")) }
 }
 
-/// Speak the battery level (wheel action "Say battery level") on a short-lived thread.
+/// Speak the battery level (wheel action "Say battery level"). Returns at once.
 /// `None` = level not known.
 pub fn play_battery_level(level: Option<(f32, bool)>) {
-    spawn(move || battery_level_samples(level));
+    enqueue(Job::Level(level));
 }
 
 /// The user's level files `battery-<N>.wav|mp3` (N = 0-100, any step) with the closest N, followed by
@@ -648,6 +723,15 @@ unsafe fn sample_kind(fmt: *const WAVEFORMATEX) -> Option<SampleKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_mic_cue_replaces_a_waiting_one() {
+        let mut q = VecDeque::new();
+        for job in [Job::Voice(Voice::MicOff), Job::Voice(Voice::BatteryFull), Job::Voice(Voice::MicOn), Job::Voice(Voice::MicOff)] {
+            add_job(&mut q, job);
+        }
+        assert_eq!(Vec::from(q), [Job::Voice(Voice::BatteryFull), Job::Voice(Voice::MicOff)]);
+    }
 
     #[test]
     fn tone_length_and_level() {

@@ -285,6 +285,8 @@ impl Worker {
             s.link = Link::NoDongle("Dongle not found".into());
             s.battery = None;
             s.software_mode = false;
+            // Unknown from here on: a stale value would silence the next flip to the same position.
+            s.mic_muted = None;
         });
     }
 
@@ -518,6 +520,7 @@ impl Worker {
                 }
             }
             Event::MicMuted(m) => {
+                log(if m { "mic boom up (muted)" } else { "mic boom down (live)" });
                 let changed = self.status.lock().map(|s| s.mic_muted != Some(m)).unwrap_or(true);
                 // In software mode the headset plays no cue of its own, so play ours.
                 if changed && self.holding {
@@ -546,8 +549,13 @@ impl Worker {
             Press::Short => &self.actions.short,
             Press::Long => &self.actions.long,
             Press::Double => &self.actions.double,
-        };
-        let did = if *a == crate::wheel::Action::SayBattery {
+        }
+        .clone();
+        let did = if a == crate::wheel::Action::SayBattery {
+            // Read now: the last reading can be 30 s old and miss that the cable was just plugged in.
+            if self.headset_ok {
+                self.read_battery();
+            }
             let b = self.status.lock().ok().and_then(|s| s.battery);
             cue::play_battery_level(b.map(|b| (b.percent(), b.charging())));
             match b {
@@ -555,7 +563,7 @@ impl Worker {
                 None => "battery level not known yet".into(),
             }
         } else {
-            run_action(a)
+            run_action(&a)
         };
         // Log only: the settings window does not show wheel presses.
         log(&format!("{} press: {did}", p.name()));

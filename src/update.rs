@@ -7,9 +7,9 @@
 use windows_sys::Win32::Networking::WinHttp::*;
 
 const HOST: &str = "api.github.com";
-const PATH: &str = "/repos/dwwarren83/Spectrum/releases/latest";
+const PATH: &str = "/repos/arbitraryintel/Spectrum/releases/latest";
 /// The only place a release link may point; anything else in the answer is ignored.
-const RELEASE_URL_PREFIX: &str = "https://github.com/dwwarren83/Spectrum/releases/";
+const RELEASE_URL_PREFIX: &str = "https://github.com/arbitraryintel/Spectrum/releases/";
 /// The answer is a few KB of JSON; refuse to read more than this.
 const MAX_BODY: usize = 1 << 20;
 
@@ -185,11 +185,11 @@ mod tests {
 
     #[test]
     fn release_json_parsed() {
-        let body = r#"{"url":"https://api.github.com/x","html_url":"https://github.com/dwwarren83/Spectrum/releases/tag/v0.6.0",
-            "author":{"html_url":"https://github.com/dwwarren83"},"tag_name": "v0.6.0","name":"x"}"#;
+        let body = r#"{"url":"https://api.github.com/x","html_url":"https://github.com/arbitraryintel/Spectrum/releases/tag/v0.6.0",
+            "author":{"html_url":"https://github.com/arbitraryintel"},"tag_name": "v0.6.0","name":"x"}"#;
         let r = parse_release(body).unwrap();
         assert_eq!(r.tag, "v0.6.0");
-        assert_eq!(r.url, "https://github.com/dwwarren83/Spectrum/releases/tag/v0.6.0");
+        assert_eq!(r.url, "https://github.com/arbitraryintel/Spectrum/releases/tag/v0.6.0");
     }
 
     /// One real request to GitHub: `cargo test -- --ignored live_check`.
@@ -207,7 +207,7 @@ mod tests {
     fn foreign_links_and_odd_tags_are_not_trusted() {
         // A link outside the project's releases is ignored: the page is built from the tag instead.
         let r = parse_release(r#"{"html_url":"https://evil.example/x","tag_name":"v1.0.0"}"#).unwrap();
-        assert_eq!(r.url, "https://github.com/dwwarren83/Spectrum/releases/tag/v1.0.0");
+        assert_eq!(r.url, "https://github.com/arbitraryintel/Spectrum/releases/tag/v1.0.0");
         // A tag with markup or spaces is not accepted at all.
         assert!(parse_release(r#"{"tag_name":"v1 && calc"}"#).is_err());
         assert!(parse_release(r#"{"message":"Not Found"}"#).is_err());
