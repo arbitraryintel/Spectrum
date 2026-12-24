@@ -19,7 +19,7 @@ charged" voice prompt; 0.4.1 added security hardening and a test suite. See [Sec
 <p>
   <img src="docs/images/settings.png" alt="Spectrum settings window" width="462">
   &nbsp;
-  <img src="docs/images/tray-menu.png" alt="Spectrum tray menu" width="225" align="top">
+  <img src="docs/images/tray-menu.png" alt="Spectrum tray menu" width="218" align="top">
 </p>
 
 ## Features
