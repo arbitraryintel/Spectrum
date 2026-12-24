@@ -6,7 +6,7 @@ These 107 MP3 files are the voice prompts that ship with Spectrum. They were gen
 - `mic-off`, `mic-on`: played when the mic boom is flipped.
 - `battery-low`, `battery-critical`: battery alerts.
 - `battery-full`: spoken when charging reaches 100 %.
-- `battery-0` to `battery-100`, `charging`: the "say battery level" wheel action ("Battery 73 percent", "charging").
+- `battery-0` to `battery-100`, `charging`: the "say battery level" wheel action ("Battery 73 percent", "charging"); `charging` also plays when you plug in the cable.
 
 **Terms:** free-plan ElevenLabs output, attributed to elevenlabs.io as the ElevenLabs terms require. ElevenLabs
 grants no commercial licence for free-plan output, so these clips are for non-commercial use only. They are

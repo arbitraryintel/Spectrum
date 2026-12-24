@@ -1,7 +1,8 @@
 //! Audio cues played on the playback endpoint of the headset in use (`profile.rs`), through WASAPI shared
 //! mode:
 //! - mute / unmute tones (generated sine blips),
-//! - voice prompts "Mic off", "Mic on", "Battery low", "Battery critical", "Battery fully charged".
+//! - voice prompts "Mic off", "Mic on", "Battery low", "Battery critical", "Charging",
+//!   "Battery fully charged".
 //!
 //! Voice prompts come from voice files (`mic-off`, `mic-on`, `battery-low`, `battery-critical`,
 //! `battery-full`, `charging`, `battery-0` to `battery-100`, as `.wav` or `.mp3`): the user's own folder
@@ -29,12 +30,19 @@ pub enum Voice {
     MicOn,
     BatteryLow,
     BatteryCritical,
+    Charging,
     BatteryFull,
 }
 
 impl Voice {
-    pub const ALL: [Voice; 5] =
-        [Voice::MicOff, Voice::MicOn, Voice::BatteryLow, Voice::BatteryCritical, Voice::BatteryFull];
+    pub const ALL: [Voice; 6] = [
+        Voice::MicOff,
+        Voice::MicOn,
+        Voice::BatteryLow,
+        Voice::BatteryCritical,
+        Voice::Charging,
+        Voice::BatteryFull,
+    ];
 
     /// File name (without `.wav`) and CLI name.
     pub fn name(self) -> &'static str {
@@ -43,6 +51,7 @@ impl Voice {
             Voice::MicOn => "mic-on",
             Voice::BatteryLow => "battery-low",
             Voice::BatteryCritical => "battery-critical",
+            Voice::Charging => "charging",
             Voice::BatteryFull => "battery-full",
         }
     }
@@ -54,6 +63,7 @@ impl Voice {
             Voice::MicOn => "Mic on",
             Voice::BatteryLow => "Battery low",
             Voice::BatteryCritical => "Battery critical",
+            Voice::Charging => "Charging",
             Voice::BatteryFull => "Battery fully charged",
         }
     }
@@ -909,7 +919,7 @@ mod tests {
         let mut levels: Vec<u32> = level_files_in(&dir).into_iter().map(|(n, _)| n).collect();
         levels.sort();
         assert_eq!(levels, (0..=100).collect::<Vec<_>>());
-        for v in Voice::ALL.map(|v| v.name()).into_iter().chain(["charging"]) {
+        for v in Voice::ALL.map(|v| v.name()) {
             assert!(dir.join(format!("{v}.mp3")).is_file(), "{v}.mp3 missing");
         }
         for e in std::fs::read_dir(&dir).unwrap().flatten() {
@@ -941,7 +951,7 @@ mod tests {
         let mut levels: Vec<u32> = level_files_from_embedded();
         levels.sort();
         assert_eq!(levels, (0..=100).collect::<Vec<_>>());
-        for v in Voice::ALL.map(|v| v.name()).into_iter().chain(["charging"]) {
+        for v in Voice::ALL.map(|v| v.name()) {
             assert!(embedded_file(&format!("{v}.mp3")).is_some(), "{v}.mp3 not built in");
         }
     }

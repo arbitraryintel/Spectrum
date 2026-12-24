@@ -1,6 +1,6 @@
 # Spectrum app (tray + settings window)
 
-Version 0.7.0 (2026-12-23). One portable executable, `spectrum.exe`, does both jobs:
+Version 0.7.1 (2026-12-24). One portable executable, `spectrum.exe`, does both jobs:
 
 | Run | What it is |
 |---|---|
@@ -72,8 +72,8 @@ Software mode and its side effects (user test 2026-12-18, `spectrum wheel --only
   short generated tones (falling for mute, rising for unmute) or a voice prompt.
 
 Voice prompts and battery alerts (v0.4, `src/cue.rs`):
-- Prompts: "Mic off", "Mic on", "Battery low", "Battery critical", "Battery fully charged". Each is a voice
-  file `mic-off`, `mic-on`, `battery-low`, `battery-critical`, `battery-full`, as `.wav` (PCM 8/16/24/32-bit or 32-bit float) or `.mp3` (decoded by
+- Prompts: "Mic off", "Mic on", "Battery low", "Battery critical", "Charging", "Battery fully charged". Each is a voice
+  file `mic-off`, `mic-on`, `battery-low`, `battery-critical`, `charging`, `battery-full`, as `.wav` (PCM 8/16/24/32-bit or 32-bit float) or `.mp3` (decoded by
   Windows Media Foundation); any rate, mono or stereo; `.wav` wins if both exist. Without a file, the default
   Windows text-to-speech voice (SAPI) speaks. iCUE's own recordings are not used (clean-room).
 - Where files are looked up, file by file: first your own folder (`%APPDATA%\Spectrum\voice\`, or
@@ -89,6 +89,8 @@ Voice prompts and battery alerts (v0.4, `src/cue.rs`):
 - Battery alerts: when the headset is on battery and the level falls to the low or critical threshold, the
   prompt is spoken once. Alerts re-arm when charging starts or the level is 2 % above the threshold again.
   The battery is read every 30 s and on the headset's battery events. Changing the levels re-checks at once.
+- "Charging": spoken when the cable is plugged in (within a couple of seconds of the headset reporting it).
+  It follows the same on/off setting as the other battery alerts.
 - "Battery fully charged": spoken once when the headset reports state 3 (fully charged), or 100 % while
   still charging, after it was seen charging below 100 %. A headset already full on the cable when Spectrum
   starts, a full headset plugged back in, or the level drifting between 99 % and 100 % in state 3 stays
@@ -98,7 +100,7 @@ Voice prompts and battery alerts (v0.4, `src/cue.rs`):
   level, taken from the first folder that has any level files (so one announcement never mixes voices), then
   `charging.wav|mp3` if charging and that file exists. Without level files the Windows
   voice says "Battery 85 percent" (", charging").
-- Test from the command line: `spectrum say mic-off|mic-on|battery-low|battery-critical|battery-full`, and
+- Test from the command line: `spectrum say mic-off|mic-on|battery-low|battery-critical|charging|battery-full`, and
   `spectrum say battery <percent> [charging]`.
 
 ## Other headsets

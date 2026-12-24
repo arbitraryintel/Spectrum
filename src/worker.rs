@@ -109,6 +109,12 @@ struct Worker {
     hold_retry: Option<Instant>,
 }
 
+/// "Charging" is due: the cable was just plugged in (on battery at the last reading, charging now). The
+/// first reading after start is not a change, so a headset already on the cable stays quiet.
+fn plugged_in(before: Option<u32>, now: u32) -> bool {
+    before == Some(device::BATTERY_DISCHARGING) && now == device::BATTERY_CHARGING
+}
+
 /// "Battery fully charged" is due: the headset reports state 3 (fully charged), or 100 % while charging,
 /// after it was seen charging below 100 %. Only a real charge arms it, so a headset already full on the
 /// cable when Spectrum starts, plugging in a full headset, or the level drifting 99 % <-> 100 % in state 3
@@ -531,12 +537,16 @@ impl Worker {
     /// Speak "Battery low" / "Battery critical" once when the level (on battery) falls to a threshold.
     /// Re-armed by charging, or when the level is back 2 % above the threshold.
     fn battery_alert(&mut self, b: &Battery) {
+        let plugged = plugged_in(self.logged_state, b.state);
         if self.logged_state != Some(b.state) {
             self.logged_state = Some(b.state);
             log(&format!("battery {:.1} %, {}", b.percent(), b.state_text()));
         }
         let full = full_charge(&mut self.full_armed, b);
         let Some((low, critical)) = self.alerts else { return };
+        if plugged {
+            cue::play_voice(Voice::Charging);
+        }
         if full {
             log(&format!("battery {:.1} %: fully charged", b.percent()));
             cue::play_voice(Voice::BatteryFull);
@@ -727,6 +737,16 @@ mod tests {
 
     fn bat(tenths: u32, state: u32) -> Battery {
         Battery { tenths, state }
+    }
+
+    #[test]
+    fn charging_announced_only_on_plug_in() {
+        let (on, off, full) = (device::BATTERY_CHARGING, device::BATTERY_DISCHARGING, device::BATTERY_FULL);
+        assert!(plugged_in(Some(off), on));
+        assert!(!plugged_in(None, on));
+        assert!(!plugged_in(Some(on), on));
+        assert!(!plugged_in(Some(full), on));
+        assert!(!plugged_in(Some(on), off));
     }
 
     #[test]

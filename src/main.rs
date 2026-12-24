@@ -19,7 +19,7 @@
 //!   spectrum report [<number> [secs]]   list headsets to report on, or listen to one (default 20 s; read-only)
 //!   spectrum micvol [0-100 | <dB>dB]   read or set the headset mic volume through Windows
 //!   spectrum tone mute|unmute   play Spectrum's own mute / unmute tones on the headset
-//!   spectrum say mic-off|mic-on|battery-low|battery-critical|battery-full   play a voice prompt on the headset
+//!   spectrum say mic-off|mic-on|battery-low|battery-critical|charging|battery-full   play a voice prompt on the headset
 //!   spectrum wheel [--config wheel.cfg] [--secs N] [--long MS] [--dbl MS] [--only dongle] [--both] [--force]
 //!                             run wheel press actions (headset-only software mode unless told otherwise)
 //!   spectrum wheelkeys [secs]   measure wheel HID events vs Windows volume keys (passive)
@@ -689,7 +689,7 @@ fn cli() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if first.as_deref() == Some("say") {
-        // `spectrum say mic-off|mic-on|battery-low|battery-critical|battery-full`: play a voice prompt on the headset.
+        // `spectrum say mic-off|mic-on|battery-low|battery-critical|charging|battery-full`: play a voice prompt on the headset.
         use spectrum::cue::{self, Voice};
         cue::set_voice_dir(spectrum::config::Settings::load().voice_dir);
         if rest.first().map(String::as_str) == Some("battery") {
@@ -724,7 +724,7 @@ fn cli() -> Result<(), Box<dyn std::error::Error>> {
                     Err(e) => eprintln!("could not make '{}': {e}", v.phrase()),
                 }
             }
-            None => eprintln!("usage: spectrum say mic-off|mic-on|battery-low|battery-critical|battery-full"),
+            None => eprintln!("usage: spectrum say mic-off|mic-on|battery-low|battery-critical|charging|battery-full"),
         }
         return Ok(());
     }
